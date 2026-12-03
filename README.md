@@ -211,7 +211,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `LoraLoader`, `LoraLoaderModelOnly` | any number, each at its own strength |
 | `CLIPSetLastLayer`, `CLIPTextEncode`, `ConditioningConcat` | `(word:1.2)` weights, `embedding:name`, ComfyUI's 77-token chunks |
 | `EmptyLatentImage`, `VAEEncode`, `VAEDecode` | |
-| `KSampler` | samplers `euler`, `euler_ancestral`, `euler_ancestral_cfg_pp`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_2m_sde_gpu`, `er_sde`; schedulers `simple`, `normal`, `karras`, `sgm_uniform`, `beta`; denoise below 1 |
+| `KSampler`, `KSamplerAdvanced` | samplers `euler`, `euler_ancestral`, `euler_ancestral_cfg_pp`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_2m_sde_gpu`, `er_sde`; schedulers `simple`, `normal`, `karras`, `sgm_uniform`, `beta`; denoise below 1; the advanced node's start and end steps, noise off and leftover noise, for passes that hand a latent on |
 | `LatentUpscale`, `LatentUpscaleBy` | `nearest-exact`, `bilinear` |
 | `LoadImage`, `LoadImageMask`, `SetLatentNoiseMask` | img2img and inpainting |
 | `UpscaleModelLoader`, `ImageUpscaleWithModel` | tiled 512 px with 32 px of overlap, as `comfy.utils.tiled_scale` |

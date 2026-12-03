@@ -253,6 +253,7 @@ impl Engine {
                 pos,
                 neg,
                 mask: noise_mask.as_ref().map(|m| (m, true)),
+                range: StepRange::default(),
             };
             let (_, x0) = self.sample_sdxl(&spec, &latent)?;
             // process_latent_out on the CPU: a true division by the scale factor

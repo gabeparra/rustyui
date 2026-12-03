@@ -762,8 +762,11 @@ impl Engine {
                 vec![Val::Latent(Tensor::zeros((b, 4, h / 8, w / 8), DType::F32, &self.dev)?)]
             }
             "KSampler" if matches!(self.input(inp, "model")?, Val::AnimaModel(_)) => vec![self.anima_ksampler(inp)?],
-            "KSampler" => {
-                let (z, mask) = self.ksampler(inp)?;
+            "KSamplerAdvanced" if matches!(self.input(inp, "model")?, Val::AnimaModel(_)) => {
+                bail!("KSamplerAdvanced: an Anima model is not implemented yet (KSampler is)")
+            }
+            "KSampler" | "KSamplerAdvanced" => {
+                let (z, mask) = self.ksampler(inp, class == "KSamplerAdvanced")?;
                 vec![match mask {
                     Some(m) => Val::MaskedLatent(z, m),
                     None => Val::Latent(z),
@@ -970,9 +973,28 @@ impl Engine {
         Ok(cond)
     }
 
-    fn ksampler(&mut self, inp: &serde_json::Map<String, Value>) -> Result<(Tensor, Option<Tensor>)> {
+    /// KSampler, or with `advanced` KSamplerAdvanced (nodes.py): the same common_ksampler with its
+    /// noise left out (add_noise "disable"), its schedule cut to start_at_step..end_at_step, and
+    /// the last sigma kept rather than set to 0 (return_with_leftover_noise "enable")
+    fn ksampler(&mut self, inp: &serde_json::Map<String, Value>, advanced: bool) -> Result<(Tensor, Option<Tensor>)> {
         // each widget its literal or what it is linked to (a primitive, a seed node)
-        let seed = self.arg(inp, "seed")?.as_u64().context("seed is not a whole number")?;
+        let seed_name = if advanced { "noise_seed" } else { "seed" };
+        let seed = self.arg(inp, seed_name)?.as_u64().with_context(|| format!("{seed_name} is not a whole number"))?;
+        let range = if advanced {
+            let choice = |e: &mut Self, name: &str, yes: &str, no: &str| -> Result<bool> {
+                let v = e.text_arg(inp, name)?;
+                anyhow::ensure!(v == yes || v == no, "KSamplerAdvanced: {name} {v:?}");
+                Ok(v == yes)
+            };
+            StepRange {
+                disable_noise: choice(self, "add_noise", "disable", "enable")?,
+                start: Some(self.int_arg(inp, "start_at_step")?),
+                last: Some(self.int_arg(inp, "end_at_step")?),
+                force_full_denoise: !choice(self, "return_with_leftover_noise", "enable", "disable")?,
+            }
+        } else {
+            StepRange::default()
+        };
         let steps = self.int_arg(inp, "steps")?;
         let cfg = self.float_arg(inp, "cfg")?;
         let sampler = self.text_arg(inp, "sampler_name")?;
@@ -998,6 +1020,7 @@ impl Engine {
             pos: &pos,
             neg: &neg,
             mask: noise_mask.as_ref().map(|t| (t, false)),
+            range,
         };
         let (out, _) = self.sample_sdxl(&spec, &latent)?;
         Ok((out, noise_mask))
@@ -1013,6 +1036,36 @@ impl Engine {
         let (seed, steps, cfg, denoise) = (s.seed, s.steps, s.cfg, s.denoise);
         let (sampler, scheduler) = (s.sampler.to_string(), s.scheduler.to_string());
         anyhow::ensure!(!pos.is_empty() && !neg.is_empty(), "KSampler: a side has no conditioning");
+        let disc = Discrete::sdxl();
+        // the schedule where ComfyUI has the model's sigma table when it makes the sampler: on the
+        // card once a sampler has loaded this checkpoint's model (Discrete::schedule)
+        let card = self.sigmas_on_card.contains(&m.ckpt).then_some(&self.dev);
+        let mut sigmas = if denoise >= 0.9999 {
+            disc.schedule(&scheduler, steps, card)?
+        } else {
+            let total = (steps as f64 / denoise) as usize;
+            let all = disc.schedule(&scheduler, total, card)?;
+            all[all.len() - (steps + 1)..].to_vec()
+        };
+        // KSampler.sample's last_step and start_step (KSamplerAdvanced): the schedule cut, and a
+        // start at or past its end hands the latent back as it came, before the model loads
+        let r = s.range;
+        if let Some(last) = r.last {
+            if last < sigmas.len() - 1 {
+                sigmas.truncate(last + 1);
+                if r.force_full_denoise {
+                    *sigmas.last_mut().context("no sigmas")? = 0.0;
+                }
+            }
+        }
+        if let Some(start) = r.start {
+            if start < sigmas.len() - 1 {
+                sigmas.drain(..start);
+            } else {
+                return Ok((latent.clone(), latent.clone()));
+            }
+        }
+        let steps = sigmas.len() - 1;
         let all: Vec<&Cond> = pos.iter().chain(neg.iter()).collect();
         anyhow::ensure!(!all.iter().any(|c| c.props.area_to_bounds), "set_cond_area \"mask bounds\" is not implemented yet");
         // one prompt a side with nothing set runs the plain CFG path, anything else ComfyUI's
@@ -1067,20 +1120,14 @@ impl Engine {
             }
         }
 
-        let disc = Discrete::sdxl();
         let skip_uncond = skips_uncond(cfg, &sampler);
-        // the schedule where ComfyUI has the model's sigma table when it makes the sampler: on the
-        // card once a sampler has loaded this checkpoint's model (Discrete::schedule)
-        let card = self.sigmas_on_card.contains(&m.ckpt).then_some(&self.dev);
-        let sigmas = if denoise >= 0.9999 {
-            disc.schedule(&scheduler, steps, card)?
-        } else {
-            let total = (steps as f64 / denoise) as usize;
-            let all = disc.schedule(&scheduler, total, card)?;
-            all[all.len() - (steps + 1)..].to_vec()
-        };
         let (b, c, h, w) = latent.dims4()?;
-        let noise = Tensor::from_vec(rng::torch_randn_cpu(seed, b * c * h * w), (b, c, h, w), &self.dev)?;
+        // prepare_empty_noise for add_noise "disable": zeros where the seed's noise would be
+        let noise = if r.disable_noise {
+            Tensor::zeros((b, c, h, w), DType::F32, &self.dev)?
+        } else {
+            Tensor::from_vec(rng::torch_randn_cpu(seed, b * c * h * w), (b, c, h, w), &self.dev)?
+        };
         let nonzero = latent.abs()?.sum_all()?.to_scalar::<f32>()? > 0.0;
         let latent_in = if nonzero { latent.affine(SDXL_SCALE, 0.0)? } else { latent.clone() };
         let s0 = sigmas[0];
@@ -1410,6 +1457,18 @@ fn same_hooks(a: &Option<Rc<HookGroup>>, b: &Option<Rc<HookGroup>>) -> bool {
 /// What one sampler run takes: KSampler's widgets, the model and prompts, and a noise mask with
 /// whether ComfyUI has it on the card when prepare_mask stretches it to the latent (Impact's
 /// samplers move it there first; common_ksampler leaves it on the CPU)
+/// What KSamplerAdvanced adds to KSampler (the default: none of it)
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StepRange {
+    /// add_noise "disable": prepare_empty_noise
+    disable_noise: bool,
+    /// start_at_step and end_at_step
+    start: Option<usize>,
+    last: Option<usize>,
+    /// a cut schedule ends at 0 (return_with_leftover_noise "disable")
+    force_full_denoise: bool,
+}
+
 struct SampleSpec<'a> {
     model: &'a Stack,
     seed: u64,
@@ -1421,6 +1480,7 @@ struct SampleSpec<'a> {
     pos: &'a Rc<Vec<Cond>>,
     neg: &'a Rc<Vec<Cond>>,
     mask: Option<(&'a Tensor, bool)>,
+    range: StepRange,
 }
 
 /// DifferentialDiffusion's denoise_mask_function (comfy_extras/nodes_differential_diffusion.py):
@@ -1980,6 +2040,7 @@ pub const NODES: &[&str] = &[
     "ConditioningConcat",
     "EmptyLatentImage",
     "KSampler",
+    "KSamplerAdvanced",
     "VAEDecode",
     "VAEEncode",
     "UpscaleModelLoader",

@@ -190,7 +190,35 @@ pub const LTX_NODES: &[&str] = &[
     "LTXVImgToVideo",
     "ModelSamplingLTXV",
     "LTXVDualCFGGuider",
+    "GetICLoRAParameters",
 ];
+
+/// A safetensors file's `__metadata__` (the strings it maps names to; empty when it has none)
+fn safetensors_metadata(path: &Path) -> Result<serde_json::Map<String, Value>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut n = [0u8; 8];
+    f.read_exact(&mut n)?;
+    let n = u64::from_le_bytes(n);
+    anyhow::ensure!(n <= 100_000_000, "{}: a header of {n} bytes", path.display());
+    let mut header = vec![0u8; n as usize];
+    f.read_exact(&mut header)?;
+    let mut h: serde_json::Map<String, Value> = serde_json::from_slice(&header).with_context(|| format!("{}: header", path.display()))?;
+    Ok(match h.remove("__metadata__") {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    })
+}
+
+/// Python's round() of a float to an integer: halves to even
+fn round_half_even(x: f64) -> f64 {
+    let r = x.round();
+    if (x - x.trunc()).abs() == 0.5 {
+        2.0 * (x / 2.0).round()
+    } else {
+        r
+    }
+}
 
 /// the latent `name` of an LTX node
 fn ltx_latent(v: Val, what: &str) -> Result<Rc<LtxLatent>> {
@@ -403,17 +431,57 @@ impl Engine {
                 vec![Val::Guider(Rc::new(Guider { model, positive, negative, cfg, audio_cfg }))]
             }
             "SamplerCustomAdvanced" => self.sampler_custom_advanced(inp)?,
+            "GetICLoRAParameters" => {
+                // the model's lora_metadata attachment, which each LoRA loaded with metadata sets
+                // (a newer one replacing an older): the newest such LoRA's, its first key ending
+                // in reference_downscale_factor, max(1, round(float(value))), else 1
+                let m = match self.input(inp, "iclora_model")? {
+                    Val::LtxModel(m) | Val::Model(m) | Val::AnimaModel(m) => m,
+                    _ => bail!("GetICLoRAParameters: iclora_model is not a model"),
+                };
+                let mut factor = 1usize;
+                for (path, _) in m.loras.iter().rev() {
+                    let md = safetensors_metadata(path)?;
+                    if md.is_empty() {
+                        continue;
+                    }
+                    if let Some(v) = md.iter().find(|(k, _)| k.ends_with("reference_downscale_factor")).map(|(_, v)| v) {
+                        let parsed = match v {
+                            Value::String(s) => s.trim().parse::<f64>().ok(),
+                            Value::Number(n) => n.as_f64(),
+                            _ => None,
+                        };
+                        if let Some(x) = parsed {
+                            anyhow::ensure!(x.is_finite(), "GetICLoRAParameters: reference_downscale_factor {x}");
+                            factor = round_half_even(x).max(1.0) as usize;
+                        }
+                    }
+                    break;
+                }
+                vec![Val::IcLora(factor)]
+            }
             "LTXVAddGuide" => {
                 let Val::LtxCond(pos) = self.input(inp, "positive")? else { bail!("LTXVAddGuide: positive is not an LTX prompt") };
                 let Val::LtxCond(neg) = self.input(inp, "negative")? else { bail!("LTXVAddGuide: negative is not an LTX prompt") };
                 let Val::Vae(vae) = self.input(inp, "vae")? else { bail!("LTXVAddGuide: vae is not a VAE") };
                 let l = ltx_latent(self.input(inp, "latent")?, "LTXVAddGuide")?;
                 let Val::Image(img) = self.input(inp, "image")? else { bail!("LTXVAddGuide: image is not an image") };
-                for opt in ["attention_mask", "iclora_parameters"] {
-                    if matches!(inp.get(opt), Some(Value::Array(_))) {
-                        bail!("LTXVAddGuide: {opt} is not implemented yet; leave it unconnected");
-                    }
-                }
+                // an IC-LoRA's reference_downscale_factor (get_reference_downscale_factor)
+                let factor = match inp.get("iclora_parameters") {
+                    Some(Value::Array(_)) => match self.input(inp, "iclora_parameters")? {
+                        Val::IcLora(f) => f.max(1),
+                        _ => bail!("LTXVAddGuide: iclora_parameters is not IC-LoRA parameters"),
+                    },
+                    _ => 1,
+                };
+                // the optional pixel-space mask (F, H, W), weighting each guide token's attention
+                let attention_mask = match inp.get("attention_mask") {
+                    Some(Value::Array(_)) => match self.input(inp, "attention_mask")? {
+                        Val::Mask(m) => Some(m),
+                        _ => bail!("LTXVAddGuide: attention_mask is not a mask"),
+                    },
+                    _ => None,
+                };
                 let frame_idx = self.arg(inp, "frame_idx")?.as_i64().context("frame_idx is not a whole number")?;
                 let strength = self.float_arg(inp, "strength")?;
                 anyhow::ensure!(l.audio.is_none(), "LTXVAddGuide: Adding guide to a combined AV latent is not supported.");
@@ -421,19 +489,56 @@ impl Engine {
                 let (_, _, f, lh, lw) = video.dims5()?;
                 let n = img.dim(0)?;
                 anyhow::ensure!(n == 1, "LTXVAddGuide: a guide video ({n} frames) is not implemented yet, one picture is");
-                // one picture: always causal_fix, one latent frame
-                let t = self.ltx_encode_picture(&img, &vae, lw, lh, "encode the guide picture")?;
+                if factor > 1 && (lw % factor != 0 || lh % factor != 0) {
+                    bail!(
+                        "LTXVAddGuide: Latent spatial size {lw}x{lh} must be divisible by reference_downscale_factor {factor} from the IC-LoRA parameters."
+                    );
+                }
+                // one picture: always causal_fix, one latent frame; an IC-LoRA's at 1 / factor of
+                // the latent's size
+                let t = self.ltx_encode_picture(&img, &vae, lw / factor, lh / factor, "encode the guide picture")?;
                 // get_latent_index: frame_idx against the latent's own frames (without earlier guides)
                 let keyframes: usize = pos.guides.iter().map(|g| g.frames).sum();
                 let count = f.checked_sub(keyframes).context("LTXVAddGuide: the latent is shorter than its guides")? as i64;
                 let fi = if frame_idx >= 0 { frame_idx } else { ((count - 1) * 8 + 1 + frame_idx).max(0) };
                 let latent_idx = (fi + 7).div_euclid(8);
-                let tf = t.dim(2)?;
+                let (tf, gh, gw) = (t.dim(2)?, t.dim(3)?, t.dim(4)?);
                 anyhow::ensure!(
                     latent_idx + tf as i64 <= f as i64,
                     "LTXVAddGuide: Conditioning frames exceed the length of the latent sequence."
                 );
-                let guide = ltx::Guide { frames: tf, h: lh, w: lw, frame_idx: fi, causal_fix: true, strength };
+                // dilate_latent: the guide on every factor-th row and column of a zero latent of
+                // the latent's size, and its mask 1 there and -1 elsewhere (f32, the VAE's output dtype)
+                let (t, dilation) = if factor > 1 {
+                    let c = t.dim(1)?;
+                    let v: Vec<f32> = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                    let mut out = vec![0f32; c * tf * lh * lw];
+                    let mut mask = vec![-1f32; tf * lh * lw];
+                    for ch in 0..c {
+                        for fr in 0..tf {
+                            for y in 0..gh {
+                                for x in 0..gw {
+                                    out[((ch * tf + fr) * lh + y * factor) * lw + x * factor] = v[((ch * tf + fr) * gh + y) * gw + x];
+                                    mask[(fr * lh + y * factor) * lw + x * factor] = 1.0;
+                                }
+                            }
+                        }
+                    }
+                    (Tensor::from_vec(out, (1, c, tf, lh, lw), &dev)?, Some(Tensor::from_vec(mask, (1, 1, tf, lh, lw), &dev)?))
+                } else {
+                    (t, None)
+                };
+                // its latent_shape is the guide latent's (frames, rows, columns) before dilation
+                let mask = match &attention_mask {
+                    Some(m) => {
+                        let m = if m.rank() == 2 { m.unsqueeze(0)? } else { m.clone() };
+                        let (mf, mh, mw) = m.dims3()?;
+                        let v: Vec<f32> = m.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                        Some(ltx::mask_to_latent(&v, mf, mh, mw, tf, gh, gw)?)
+                    }
+                    None => None,
+                };
+                let guide = ltx::Guide { frames: tf, h: lh, w: lw, frame_idx: fi, causal_fix: true, strength, mask, downscale: factor };
                 let add = |c: &LtxCond| {
                     let mut g = c.guides.clone();
                     g.push(guide.clone());
@@ -445,9 +550,23 @@ impl Engine {
                     Some(m) => m.clone(),
                     None => Tensor::ones((1, 1, f, 1, 1), DType::F32, &dev)?,
                 };
-                let (mb, mc, _, mh, mw) = mask.dims5()?;
+                let (mb, mc, mf, mh, mw) = mask.dims5()?;
                 anyhow::ensure!(mc == 1, "LTXVAddGuide: the latent's noise mask has {mc} channels (torch.cat refuses it)");
-                let kept = Tensor::full((1.0 - strength).max(0.0) as f32, (mb, 1, tf, mh, mw), &dev)?;
+                let (mask, kept) = match &dilation {
+                    // append_keyframe with a guide mask: both at the larger size (a 1 x 1 plane
+                    // expanded), the guide's guide_mask - strength in f32, negative off the grid
+                    Some(d) => {
+                        let mask = if (mh, mw) == (lh, lw) {
+                            mask
+                        } else {
+                            anyhow::ensure!(mh == 1 && mw == 1, "LTXVAddGuide: a {mh}x{mw} noise mask on a {lh}x{lw} latent");
+                            mask.broadcast_as((mb, 1, mf, lh, lw))?.contiguous()?
+                        };
+                        let s = Tensor::new(strength as f32, &dev)?;
+                        (mask, d.broadcast_sub(&s)?.broadcast_as((mb, 1, tf, lh, lw))?.contiguous()?)
+                    }
+                    None => (mask, Tensor::full((1.0 - strength).max(0.0) as f32, (mb, 1, tf, mh, mw), &dev)?),
+                };
                 let video = Tensor::cat(&[video, &t.to_dtype(DType::F32)?], 2)?;
                 let mask = Tensor::cat(&[&mask, &kept], 2)?;
                 vec![
@@ -520,7 +639,7 @@ impl Engine {
                     None => Tensor::ones((1, 1, f, 1, 1), DType::F32, &dev)?,
                 };
                 // get_keyframe_idxs(positive, latent_shape): its keyframe tokens in this latent's frames
-                let n = pos.guides.iter().map(ltx::Guide::tokens).sum::<usize>() / (h * w);
+                let n = pos.guides.iter().map(ltx::Guide::keyframe_tokens).sum::<usize>() / (h * w);
                 if n == 0 {
                     vec![
                         Val::LtxCond(pos),

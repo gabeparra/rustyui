@@ -251,7 +251,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `CLIPTextEncode`, `LTXVConditioning` | |
 | `EmptyLTXVLatentVideo`, `LTXVEmptyLatentAudio`, `LTXVConcatAVLatent`, `LTXVSeparateAVLatent` | |
 | `LTXVImgToVideo`, `LTXVImgToVideoInplace`, `LTXVPreprocess` | |
-| `LTXVAddGuide`, `LTXVCropGuides` | one picture per guide. Not yet: `attention_mask`, IC-LoRA parameters |
+| `LTXVAddGuide`, `LTXVCropGuides`, `GetICLoRAParameters` | one picture per guide, with its `attention_mask` and an IC-LoRA's `reference_downscale_factor` (the guide encoded smaller and dilated onto the latent, only its grid's tokens entering the DiT) |
 | `ModelSamplingLTXV`, `LTXVScheduler`, `ManualSigmas`, `RandomNoise`, `KSamplerSelect` | `euler`, `euler_ancestral` |
 | `CFGGuider`, `LTXVDualCFGGuider`, `SamplerCustomAdvanced` | CFG above 1 runs batched, as ComfyUI's server does, guides included |
 | `LatentUpscaleModelLoader`, `LTXVLatentUpsampler` | the x2 spatial and temporal upscalers |
@@ -729,8 +729,8 @@ download instructions for Intel MKL, Intel IPP ICV and PyAV's FFmpeg.
 - Only the nodes listed above. There is no Python host: custom nodes are ported to Rust one at a
   time, each as its pack defines it, and a graph with a node not ported yet is refused, with the
   node's name.
-- LTX-2.3: `LTXVAddGuide` takes one picture and no `attention_mask` or IC-LoRA parameters; `t2v`
-  from the command line is silent.
+- LTX-2.3: `LTXVAddGuide` takes one picture, not a guide video; `t2v` from the command line is
+  silent.
 - Exactness is checked against one reference setup (above). On other GPUs, CPUs or library
   versions the numbers can differ, as ComfyUI's own would.
 - The node graph has no undo or interrupt button, and ComfyUI subgraphs open there as red nodes.

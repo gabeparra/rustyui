@@ -444,7 +444,7 @@ pub fn debug_guide(ckpt: &Path, reference: &Path, start: &Path, vae: &Path, stre
     ltx::compare("latent_image (packed)", &pack(&m.v_latent, &m.a_latent)?, &get("latent_image")?)?;
     let mask = pack(&m.v_mask.broadcast_as(vs.as_slice())?, &m.a_mask.broadcast_as(as_.as_slice())?)?;
     ltx::compare("denoise mask (packed)", &mask, &get("denoise_mask")?)?;
-    let guides = [ltx::Guide { frames: fg - f, h, w, frame_idx: 0, causal_fix: true, strength }];
+    let guides = [ltx::Guide { frames: fg - f, h, w, frame_idx: 0, causal_fix: true, strength, mask: None, downscale: 1 }];
     let ours_kf: Vec<i64> = guides[0].coords().flat_map(|c| c.into_iter().flatten()).collect();
     // theirs (1, 3, tokens, 2) as (tokens, 3, 2)
     let theirs_kf: Vec<i64> = get("in.keyframe_idxs")?.squeeze(0)?.permute((1, 0, 2))?.contiguous()?.flatten_all()?.to_vec1()?;

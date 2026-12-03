@@ -791,11 +791,64 @@ pub struct Guide {
     /// latent_to_pixel_coords' causal_fix for its frames (a lone first frame covers one pixel frame)
     pub causal_fix: bool,
     pub strength: f64,
+    /// LTXVAddGuide's attention_mask brought down to one weight a token (`mask_to_latent`), the
+    /// values bf16 as the model's dtype makes them; none without a mask
+    pub mask: Option<Vec<f32>>,
+    /// an IC-LoRA's reference_downscale_factor (1: none): the guide was encoded this many times
+    /// smaller and dilated onto the latent's grid, every `downscale`-th row and column, and only
+    /// those tokens enter the model (_process_input's grid_mask)
+    pub downscale: usize,
+}
+
+/// _downsample_mask_to_latent for a guide of `f_lat` x `h_lat` x `w_lat` latents from a pixel mask
+/// (f_pix, h, w): the mask in bf16 (the model's dtype), each frame brought to the latent grid by
+/// F.interpolate(mode="area"), which is adaptive_avg_pool2d on CUDA: each cell the f32 sum of its
+/// bf16 inputs row by row, divided by its height and then its width, rounded to bf16. One latent
+/// frame takes the first pixel frame alone; more are not handled (rustyui's guides are pictures).
+pub fn mask_to_latent(mask: &[f32], f_pix: usize, h: usize, w: usize, f_lat: usize, h_lat: usize, w_lat: usize) -> Result<Vec<f32>> {
+    anyhow::ensure!(f_pix >= 1 && mask.len() == f_pix * h * w, "a mask of {} values for {f_pix} x {h} x {w}", mask.len());
+    anyhow::ensure!(f_lat == 1, "an attention mask for a guide of {f_lat} latent frames is not implemented yet (one picture is)");
+    let bf = |x: f32| half::bf16::from_f32(x).to_f32();
+    // torch's start_index / end_index: floor and ceil of a float division
+    let start = |a: usize, b: usize, c: usize| ((a * c) as f32 / b as f32).floor() as usize;
+    let end = |a: usize, b: usize, c: usize| (((a + 1) * c) as f32 / b as f32).ceil() as usize;
+    let mut out = Vec::with_capacity(h_lat * w_lat);
+    for oh in 0..h_lat {
+        let (h0, h1) = (start(oh, h_lat, h), end(oh, h_lat, h));
+        for ow in 0..w_lat {
+            let (w0, w1) = (start(ow, w_lat, w), end(ow, w_lat, w));
+            let mut sum = 0f32;
+            for ih in h0..h1 {
+                for iw in w0..w1 {
+                    sum += bf(mask[ih * w + iw]);
+                }
+            }
+            out.push(bf(sum / (h1 - h0) as f32 / (w1 - w0) as f32));
+        }
+    }
+    Ok(out)
 }
 
 impl Guide {
-    pub fn tokens(&self) -> usize {
+    /// Whether the grid's tokens enter the model: a dilated guide's mask there is 1 - strength,
+    /// and any negative value drops its token (grid_mask), the dilation's other cells always
+    pub fn kept(&self) -> bool {
+        self.downscale <= 1 || 1.0f32 - self.strength as f32 >= 0.0
+    }
+
+    /// The tokens its keyframe_idxs hold: its whole frames, a dilated guide's too (they are
+    /// recorded from the dilated latent; the model drops the cells off the grid only when it runs)
+    pub fn keyframe_tokens(&self) -> usize {
         self.frames * self.h * self.w
+    }
+
+    /// The tokens it brings into the model: its whole frames, or a dilated guide's grid cells
+    pub fn tokens(&self) -> usize {
+        if !self.kept() {
+            return 0;
+        }
+        let d = self.downscale.max(1);
+        self.frames * self.h.div_ceil(d) * self.w.div_ceil(d)
     }
 
     /// keyframe_idxs: each token's (start, end) pixel coordinates in time, rows and columns
@@ -807,10 +860,19 @@ impl Guide {
                 8 * g
             }
         };
-        (0..self.frames as i64).flat_map(move |g| {
-            (0..self.h as i64).flat_map(move |hi| {
-                (0..self.w as i64)
-                    .map(move |wi| [[t(g) + self.frame_idx, t(g + 1) + self.frame_idx], [32 * hi, 32 * (hi + 1)], [32 * wi, 32 * (wi + 1)]])
+        // a dilated guide's tokens are its grid cells, each standing for d x d latent cells: its
+        // end moves on by (d - 1) * 32 pixels (add_keyframe_index's spatial_end_offset)
+        let d = self.downscale.max(1) as i64;
+        let frames = if self.kept() { self.frames as i64 } else { 0 };
+        (0..frames).flat_map(move |g| {
+            (0..self.h as i64).step_by(d as usize).flat_map(move |hi| {
+                (0..self.w as i64).step_by(d as usize).map(move |wi| {
+                    [
+                        [t(g) + self.frame_idx, t(g + 1) + self.frame_idx],
+                        [32 * hi, 32 * (hi + 1) + 32 * (d - 1)],
+                        [32 * wi, 32 * (wi + 1) + 32 * (d - 1)],
+                    ]
+                })
             })
         })
     }
@@ -824,19 +886,58 @@ pub struct GuideMask {
 }
 
 /// _build_guide_self_attention_mask for `total` video tokens ending in the guides' tokens: none
-/// when every guide's strength is 1 (as bf16 weights too)
+/// when every guide's strength is 1 and none has a mask, or every weight comes to 1 in bf16. A
+/// guide with a mask weighs each token by its mask value times the strength (a bf16 tensor times a
+/// Python float: the product in f32, rounded to bf16).
 pub fn guide_mask(total: usize, guides: &[Guide], dev: &Device) -> Result<Option<GuideMask>> {
     let n: usize = guides.iter().map(Guide::tokens).sum();
-    if n == 0 || !guides.iter().any(|g| g.strength != 1.0) {
+    if n == 0 || !guides.iter().any(|g| g.strength != 1.0 || g.mask.is_some()) {
         return Ok(None);
     }
-    let weights: Vec<f64> = guides.iter().flat_map(|g| std::iter::repeat_n(g.strength, g.tokens())).collect();
+    let mut weights: Vec<f64> = Vec::with_capacity(n);
+    for g in guides {
+        match &g.mask {
+            Some(m) => {
+                anyhow::ensure!(m.len() == g.tokens(), "a guide mask of {} weights for {} tokens", m.len(), g.tokens());
+                weights.extend(m.iter().map(|&v| half::bf16::from_f32(v * g.strength as f32).to_f32() as f64));
+            }
+            None => weights.extend(std::iter::repeat_n(g.strength, g.tokens())),
+        }
+    }
     if weights.iter().all(|&w| half::bf16::from_f32(w as f32).to_f32() == 1.0) {
         return Ok(None);
     }
     anyhow::ensure!(n <= total, "{n} guide tokens in a latent of {total}");
     let (noisy, tracked) = guide_masks(total, total - n, &weights, dev)?;
     Ok(Some(GuideMask { guide_start: total - n, noisy, tracked }))
+}
+
+/// _process_input's grid_mask for a (f, h, w) latent ending in `guides`' frames, as the token
+/// indices that enter the model, or None when every token does (no dilated guide)
+pub fn token_keep(f: usize, h: usize, w: usize, guides: &[Guide]) -> Result<Option<Vec<u32>>> {
+    if guides.iter().all(|g| g.downscale <= 1) {
+        return Ok(None);
+    }
+    let gf: usize = guides.iter().map(|g| g.frames).sum();
+    anyhow::ensure!(gf <= f, "ltx: guides of {gf} frames on a latent of {f}");
+    let ppf = h * w;
+    let mut keep: Vec<u32> = (0..((f - gf) * ppf) as u32).collect();
+    let mut frame = f - gf;
+    for g in guides {
+        anyhow::ensure!(g.h == h && g.w == w, "ltx: a {}x{} guide on a {h}x{w} latent", g.h, g.w);
+        let d = g.downscale.max(1);
+        for _ in 0..g.frames {
+            if g.kept() {
+                for hi in (0..h).step_by(d) {
+                    for wi in (0..w).step_by(d) {
+                        keep.push((frame * ppf + hi * w + wi) as u32);
+                    }
+                }
+            }
+            frame += 1;
+        }
+    }
+    Ok(Some(keep))
 }
 
 /// debug-guide-attn REF: the guide-masked self-attention (kernels::guide_attention on cuDNN)
@@ -1142,13 +1243,24 @@ impl Dit {
     /// linear fuses the bias like the rest. With guides (`keyframes`), _process_input picks the
     /// tokens through its grid mask first, a copy, so the video's linear fuses its bias too.
     pub fn patchify(&self, v: &Tensor, a: &Tensor, keyframes: bool) -> Result<(Tensor, Tensor)> {
+        self.patchify_kept(v, a, keyframes, None)
+    }
+
+    /// `patchify`, with only the tokens `keep` names entering the video stream (a dilated guide's
+    /// grid_mask): (B, keep.len(), 4096)
+    pub fn patchify_kept(&self, v: &Tensor, a: &Tensor, keyframes: bool, keep: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
         let (b, c, f, h, w) = v.dims5()?;
+        let n = keep.map_or(Ok(f * h * w), |k| k.dim(0))?;
         let vx = match &self.patchify_proj {
             // x[:, grid_mask, :] is a contiguous (b, tokens, c) copy, which F.linear flattens to
             // all its rows for one fused product (CFG's negative and prompt in one call: b is 2)
             Linear::Bf16 { w: wt, b: bias } if keyframes => {
-                let x = v.reshape((b, c, f * h * w))?.transpose(1, 2)?.contiguous()?.reshape((b * f * h * w, c))?;
-                kernels::torch_linear(&x, wt, bias)?
+                let x = v.reshape((b, c, f * h * w))?.transpose(1, 2)?;
+                let x = match keep {
+                    Some(k) => x.contiguous()?.index_select(k, 1)?,
+                    None => x.contiguous()?,
+                };
+                kernels::torch_linear(&x.reshape((b * n, c))?, wt, bias)?
             }
             Linear::Bf16 { w: wt, b: bias } if b == 1 => kernels::torch_linear_channels_first(&v.reshape((c, b * f * h * w))?, wt, bias)?,
             // a batch of permuted views: matmul's reshape copies them into (b * tokens, c), mm on
@@ -1159,7 +1271,8 @@ impl Dit {
             }
             Linear::Fp8 { .. } => anyhow::bail!("ltx: an fp8 patchify_proj is not handled"),
         };
-        let vx = vx.reshape((b, f * h * w, ()))?;
+        anyhow::ensure!(keep.is_none() || keyframes, "ltx: a grid mask without guides");
+        let vx = vx.reshape((b, n, ()))?;
         let (ab, ac, at, af) = a.dims4()?;
         let ax = a.permute((0, 2, 1, 3))?.reshape((ab, at, ac * af))?;
         Ok((vx, self.audio_patchify_proj.forward(&ax)?))
@@ -1180,19 +1293,17 @@ impl Dit {
                 }
             }
         }
-        let n: usize = guides.iter().map(Guide::tokens).sum();
-        if n > 0 {
-            if guides.iter().any(|g| g.h != h || g.w != w) || n > v.len() {
+        // the guides' frames, the last ones, take the positions of the tokens they bring in
+        // (keyframe_idxs, a dilated guide's only for its grid cells)
+        let gf: usize = guides.iter().map(|g| g.frames).sum();
+        if gf > 0 {
+            if guides.iter().any(|g| g.h != h || g.w != w) || gf > f {
                 anyhow::bail!("ltx: guides {guides:?} do not fit a {f}x{h}x{w} latent (crop the guides before resizing it)");
             }
-            let start = v.len() - n;
-            for (slot, c) in v[start..].iter_mut().zip(guides.iter().flat_map(Guide::coords)) {
-                *slot = [
-                    [c[0][0] as f32 * inv_fps, c[0][1] as f32 * inv_fps],
-                    [c[1][0] as f32, c[1][1] as f32],
-                    [c[2][0] as f32, c[2][1] as f32],
-                ];
-            }
+            v.truncate((f - gf) * h * w);
+            v.extend(guides.iter().flat_map(Guide::coords).map(|c| {
+                [[c[0][0] as f32 * inv_fps, c[0][1] as f32 * inv_fps], [c[1][0] as f32, c[1][1] as f32], [c[2][0] as f32, c[2][1] as f32]]
+            }));
         }
         // audio latents in seconds: mel frame 4k, causal (+1 - 4, at least 0), * 160 / 16000
         let inv_sr = 1.0f32 / 16000.0;
@@ -1209,6 +1320,22 @@ impl Dit {
     /// _process_output: LayerNorm (no affine, eps 1e-6), modulate by the 2-row table plus the
     /// embedded timestep, project, unpatchify to (1, 128, F, H, W) and (1, 8, T, 16)
     pub fn output(&self, vx: &Tensor, ax: &Tensor, ts: &Timesteps, f: usize, h: usize, w: usize) -> Result<(Tensor, Tensor)> {
+        self.output_kept(vx, ax, ts, f, h, w, None)
+    }
+
+    /// `output`, the video's tokens `keep` names put back in their places among zeros first
+    /// (full_x[:, grid_mask, :] = x)
+    #[allow(clippy::too_many_arguments)]
+    pub fn output_kept(
+        &self,
+        vx: &Tensor,
+        ax: &Tensor,
+        ts: &Timesteps,
+        f: usize,
+        h: usize,
+        w: usize,
+        keep: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
         let head = |x: &Tensor, table: &Tensor, emb: &Tensor, proj: &Linear| -> Result<Tensor> {
             // emb first: it may hold a row per frame or per token, which the table row repeats over
             let shift = kernels::ltx_add(emb, &table.get(0)?.reshape((1, 1, ()))?)?;
@@ -1218,6 +1345,20 @@ impl Dit {
         let v = head(vx, &self.scale_shift_table, &ts.v_embedded, &self.proj_out)?;
         let a = head(ax, &self.audio_scale_shift_table, &ts.a_embedded, &self.audio_proj_out)?;
         let (b, c) = (v.dim(0)?, v.dim(2)?);
+        let v = match keep {
+            Some(k) => {
+                // every place takes its kept token, or the zero row appended after them: a copy,
+                // as the assignment is
+                let n = v.dim(1)?;
+                let mut from = vec![n as u32; f * h * w];
+                for (i, &p) in k.to_vec1::<u32>()?.iter().enumerate() {
+                    from[p as usize] = i as u32;
+                }
+                let from = Tensor::new(from, v.device())?;
+                Tensor::cat(&[&v, &Tensor::zeros((b, 1, c), v.dtype(), v.device())?], 1)?.index_select(&from, 1)?
+            }
+            None => v,
+        };
         let v = v.reshape((b, f, h, w, c))?.permute((0, 4, 1, 2, 3))?.contiguous()?;
         let t = a.dim(1)?;
         let a = a.reshape((b, t, 8, 16))?.permute((0, 2, 1, 3))?.contiguous()?;
@@ -1596,10 +1737,23 @@ impl Dit {
     ) -> Result<(Tensor, Tensor)> {
         let dev = v_lat.device().clone();
         let (_, _, f, h, w) = v_lat.dims5()?;
+        // a dilated guide's other cells never enter the model, nor their timesteps
+        let keep = match token_keep(f, h, w, guides)? {
+            Some(k) => Some(Tensor::new(k, &dev)?),
+            None => None,
+        };
+        let kept_t;
+        let v_t = match &keep {
+            Some(k) if v_t.elem_count() > 1 => {
+                kept_t = v_t.flatten_all()?.index_select(k, 0)?;
+                &kept_t
+            }
+            _ => v_t,
+        };
         let ts = self.timesteps(v_t, a_t, h * w, spatial, v_lat.dim(0)?)?;
-        let (mut vx, mut ax) = self.patchify(v_lat, a_lat, !guides.is_empty())?;
+        let (mut vx, mut ax) = self.patchify_kept(v_lat, a_lat, !guides.is_empty(), keep.as_ref())?;
         let pos = self.positions(f, h, w, fps, a_lat.dim(2)?, guides, &dev)?;
-        let mask = guide_mask(f * h * w, guides, &dev)?;
+        let mask = guide_mask(vx.dim(1)?, guides, &dev)?;
         let v_ctx = context.narrow(2, 0, 4096)?.contiguous()?;
         let a_ctx = context.narrow(2, 4096, 2048)?.contiguous()?;
         let args = BlockArgs {
@@ -1649,7 +1803,7 @@ impl Dit {
             each_block(i, &vx, &ax)?;
             i += 1;
         }
-        self.output(&vx, &ax, &ts, f, h, w)
+        self.output_kept(&vx, &ax, &ts, f, h, w, keep.as_ref())
     }
 }
 
@@ -2146,7 +2300,24 @@ pub fn debug_sample(ckpt: &str, ref2: &str, sample_ref: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::spread_order;
+    use super::{mask_to_latent, spread_order};
+
+    /// F.interpolate(mode="area") of a bf16 mask as torch 2.11 gives it (2026-12-03, on the CPU,
+    /// whose adaptive_avg_pool2d sums and divides as the CUDA kernel does): bins of uneven size
+    /// (29 x 37 to 4 x 5) and even ones (64 x 40 to 2 x 2) over fractional values
+    #[test]
+    fn mask_to_latent_like_torch() {
+        let bits = |v: Vec<f32>| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let (h, w) = (29, 37);
+        let m: Vec<f32> = (0..h * w).map(|k| (((k / w) * 7 + (k % w) * 3) % 11) as f32 / 10.0).collect();
+        let want: [u32; 20] = [
+            0x3f020000, 0x3efe0000, 0x3f000000, 0x3f020000, 0x3efe0000, 0x3efd0000, 0x3f040000, 0x3eff0000, 0x3efd0000, 0x3f040000,
+            0x3efe0000, 0x3eff0000, 0x3f020000, 0x3efe0000, 0x3eff0000, 0x3f040000, 0x3f000000, 0x3efa0000, 0x3f040000, 0x3f000000,
+        ];
+        assert_eq!(bits(mask_to_latent(&m, 1, h, w, 1, 4, 5).unwrap()), want);
+        let m: Vec<f32> = (0..64 * 40).map(|k| ((k % 40) as f64 / 23.0).min(1.0) as f32).collect();
+        assert_eq!(bits(mask_to_latent(&m, 1, 64, 40, 1, 2, 2).unwrap()), [0x3ed40000, 0x3f7d0000, 0x3ed40000, 0x3f7d0000]);
+    }
 
     /// Every block once, and at every count of resident blocks they lie spread among the streamed
     /// ones: no two side by side while half or fewer stay, no two streamed side by side past that

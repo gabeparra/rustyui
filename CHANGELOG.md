@@ -18,6 +18,8 @@ All notable changes to rustyui are listed here. The format follows
 - `debug-anima`, every stage of an Anima graph against a capture from ComfyUI.
 - `KSamplerAdvanced` for SDXL: start and end steps, noise off and leftover noise, as two-pass
   workflows use it.
+- LTX-2.3: `LTXVAddGuide`'s `attention_mask` and IC-LoRA parameters (`GetICLoRAParameters`, an
+  IC-LoRA's `reference_downscale_factor`).
 - LTX-2.3: CFG above 1 together with image guides (`LTXVAddGuide` with `CFGGuider` or
   `LTXVDualCFGGuider`), the negative and the prompt as one batch as ComfyUI's server runs them.
 

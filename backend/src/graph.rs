@@ -98,6 +98,8 @@ enum Val {
     LtxCond(Rc<LtxCond>),
     /// UNETLoader's LTX-2.3 DiT, and LoRAs on it
     LtxModel(Rc<Stack>),
+    /// GetICLoRAParameters' IC_LORA_PARAMETERS: the reference_downscale_factor
+    IcLora(usize),
     /// LTXVAudioVAELoader's audio VAE (its file)
     AudioVae(PathBuf),
     /// ComfyUI's AUDIO: a waveform (B, C, samples) f32 and its sample rate

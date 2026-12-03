@@ -45,6 +45,8 @@ import asyncio, copy, json, os, shlex, signal, statistics, subprocess, sys, time
 PORT = {"comfy": 8199, "rusty": 8198}
 ORDER = ["comfy", "rusty", "rusty", "comfy", "comfy", "rusty"]
 CHANGES = [", at dusk", ", in winter", ", under a stormy sky", ", in fog"]
+# the nodes whose progress is sampling steps
+SAMPLERS = {"KSampler", "KSamplerAdvanced", "SamplerCustomAdvanced", "SamplerCustom"}
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -179,7 +181,8 @@ async def run_graph(aiohttp, sess, base, g, label, cid, limit):
     done = done or time.time()
     steps = {}
     for t, k, v in ev:
-        if k == "prog":
+        # the samplers' progress only: ComfyUI's ImageUpscaleWithModel reports its tiles too
+        if k == "prog" and g.get(str(v[0]), {}).get("class_type") in SAMPLERS:
             steps.setdefault(str(v[0]), {"max": v[2], "t": {}})["t"].setdefault(v[1], t)
     # a sampler's steps alone: the time from its first step's end to its last, scaled to all its steps
     alone = sum((s["t"][s["max"]] - s["t"][1]) / (s["max"] - 1) * s["max"] for s in steps.values() if s["max"] and s["max"] > 1 and 1 in s["t"] and s["max"] in s["t"])

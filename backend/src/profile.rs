@@ -40,6 +40,20 @@ pub fn time<R>(name: &'static str, dev: &Device, f: impl FnOnce() -> Result<R>) 
     Ok(r)
 }
 
+/// Adds `secs` to section `name`, for code that times a piece itself (synchronising around it)
+pub fn add(name: &'static str, secs: f64) {
+    if !enabled() {
+        return;
+    }
+    TIMES.with(|m| {
+        let mut m = m.borrow_mut();
+        let key = SCOPE.with(|c| if c.get().is_empty() { name.to_string() } else { format!("{}: {name}", c.get()) });
+        let e = m.entry(key).or_insert((0.0, 0));
+        e.0 += secs;
+        e.1 += 1;
+    });
+}
+
 pub fn report() {
     if !enabled() {
         return;

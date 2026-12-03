@@ -1242,10 +1242,29 @@ pub fn debug_io(ckpt: &str, reference: &str) -> Result<()> {
     Ok(())
 }
 
+/// The order the DiT's `count` blocks take the card in, and leave it in reverse: counting with
+/// the bits reversed (0, 32, 16, 48, 8, 40, ... for 64), so however many fit, the ones that stay
+/// are spread evenly among the ones that stream. A streamed block's upload overlaps the blocks
+/// that run before it, one block ahead; with the first blocks resident and the rest streamed the
+/// copy stream sat idle while the resident ones ran, a fifth of each step at 21 of 48 resident.
+/// The order depends on nothing but `count`, so the blocks that stream, and their page-locked
+/// copies, stay the same from graph to graph.
+fn spread_order(count: usize) -> Vec<usize> {
+    // RUSTYUI_NO_SPREAD=1: the first blocks stay and the last ones stream, as before, for comparison
+    if std::env::var_os("RUSTYUI_NO_SPREAD").is_some() {
+        return (0..count).collect();
+    }
+    let size = count.next_power_of_two();
+    let bits = size.trailing_zeros();
+    (0..size).map(|i| if bits == 0 { 0 } else { ((i as u32).reverse_bits() >> (32 - bits)) as usize }).filter(|&k| k < count).collect()
+}
+
 /// The DiT's blocks, kept on the GPU between calls while more than `reserve` bytes stay free;
 /// the rest are read from the checkpoint each time they are needed.
 pub struct BlockCache {
     resident: Vec<Option<std::rc::Rc<Block>>>,
+    /// `spread_order` of the DiT's blocks (empty until `preload` has counted them)
+    order: Vec<usize>,
     reserve: usize,
     /// more to keep free than the tokens ask for, after a sampling that ran out of memory
     margin: usize,
@@ -1287,6 +1306,7 @@ impl BlockCache {
     pub fn new(reserve: usize) -> Self {
         Self {
             resident: vec![],
+            order: vec![],
             reserve,
             margin: 0,
             loras: None,
@@ -1396,7 +1416,7 @@ impl BlockCache {
         self.next = None;
         let mut gone = 0;
         while gone < n {
-            match self.resident.iter().rposition(|b| b.is_some()) {
+            match self.last_resident() {
                 Some(i) => self.resident[i] = None,
                 None => break,
             }
@@ -1406,11 +1426,17 @@ impl BlockCache {
         Ok(gone)
     }
 
+    /// The resident block that leaves the card first: the last of them in `order`
+    fn last_resident(&self) -> Option<usize> {
+        let there = |k: &usize| self.resident.get(*k).is_some_and(|b| b.is_some());
+        self.order.iter().rev().copied().find(there).or_else(|| self.resident.iter().rposition(|b| b.is_some()))
+    }
+
     fn evict_to(&mut self, free_wanted: usize, dev: &Device) -> Result<()> {
         kernels::wait_uploads()?;
         self.next = None;
         while free_vram(dev)? < free_wanted {
-            match self.resident.iter().rposition(|b| b.is_some()) {
+            match self.last_resident() {
                 Some(i) => {
                     self.resident[i] = None;
                     dev.synchronize()?;
@@ -1432,9 +1458,15 @@ impl BlockCache {
             self.block_bytes = Self::block_parts(st, 0).iter().map(|p| p.1).sum();
         }
         self.fold_all(st, dev)?;
-        let mut i = 0;
+        if self.order.is_empty() {
+            let mut count = 0;
+            while st.get(&format!("{DIT}transformer_blocks.{count}.scale_shift_table")).is_ok() {
+                count += 1;
+            }
+            self.order = spread_order(count);
+        }
         let mut all = true;
-        while st.get(&format!("{DIT}transformer_blocks.{i}.scale_shift_table")).is_ok() {
+        for i in self.order.clone() {
             // room to load this block (and fold its LoRAs in) beyond the activations' share
             if std::env::var_os("RUSTYUI_TRACE_VRAM").is_some() {
                 eprintln!(
@@ -1454,17 +1486,11 @@ impl BlockCache {
                 all = false;
                 break;
             }
-            i += 1;
         }
         // blocks left over load during every step: keep room for them beside the activations
         if !all {
             self.evict_to(self.reserve + self.streaming_need(), dev)?;
-            let n = i.max(self.resident.len());
-            let mut count = n;
-            while st.get(&format!("{DIT}transformer_blocks.{count}.scale_shift_table")).is_ok() {
-                count += 1;
-            }
-            let list: Vec<usize> = (0..count).filter(|&k| self.resident.get(k).is_none_or(|b| b.is_none())).collect();
+            let list: Vec<usize> = (0..self.order.len()).filter(|&k| self.resident.get(k).is_none_or(|b| b.is_none())).collect();
             // a page-locked host copy of them, so each step's uploads are DMA (folded LoRA layers
             // upload from their own host copies, through the staging buffer)
             if let (Some(key), None) = (&self.key, &self.loras) {
@@ -1567,11 +1593,32 @@ impl Dit {
             a_prompt: &ts.a_prompt,
             v_mask: mask.as_ref(),
         };
+        // RUSTYUI_PROFILE=1: what a block's weights are waited for (its upload not done when the
+        // block before it is) and what its kernels take, each with the card synchronised around it
+        let profile = crate::profile::enabled();
+        let timed = |name: &'static str, since: Option<std::time::Instant>| -> Result<()> {
+            if let Some(t) = since {
+                dev.synchronize()?;
+                crate::profile::add(name, t.elapsed().as_secs_f64());
+            }
+            Ok(())
+        };
+        let start = || -> Result<Option<std::time::Instant>> {
+            if !profile {
+                return Ok(None);
+            }
+            dev.synchronize()?;
+            Ok(Some(std::time::Instant::now()))
+        };
         let mut i = 0;
         while st.get(&format!("{DIT}transformer_blocks.{i}.scale_shift_table")).is_ok() {
+            let t = start()?;
             let blk = cache.get(st, i, &dev)?;
+            timed("ltx: wait for a block's weights", t)?;
             cache.prefetch(st, i, &dev)?;
+            let t = start()?;
             let (v2, a2) = blk.forward(&vx, &ax, &args)?;
+            timed("ltx: a block's kernels", t)?;
             (vx, ax) = (v2, a2);
             each_block(i, &vx, &ax)?;
             i += 1;
@@ -2069,4 +2116,33 @@ pub fn debug_sample(ckpt: &str, ref2: &str, sample_ref: &str) -> Result<()> {
     println!("8 steps ({} of the blocks resident): {:.1} s", cache.resident(), t.elapsed().as_secs_f64());
     compare("sampled (packed)", &pack(&v, &a)?, &get("sampled")?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spread_order;
+
+    /// Every block once, and at every count of resident blocks they lie spread among the streamed
+    /// ones: no two side by side while half or fewer stay, no two streamed side by side past that
+    #[test]
+    fn spread_order_spreads_the_resident_blocks() {
+        for count in [1usize, 2, 3, 28, 48, 64] {
+            let order = spread_order(count);
+            let mut seen = order.clone();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..count).collect::<Vec<_>>(), "{count} blocks");
+        }
+        let order = spread_order(48);
+        assert_eq!(order[..6], [0, 32, 16, 8, 40, 24]);
+        for resident in 1..48 {
+            let mut there = [false; 48];
+            order[..resident].iter().for_each(|&k| there[k] = true);
+            let pairs = |v: bool| (0..47).filter(|&k| there[k] == v && there[k + 1] == v).count();
+            if resident <= 24 {
+                assert_eq!(pairs(true), 0, "{resident} resident: two side by side");
+            } else if resident >= 36 {
+                assert_eq!(pairs(false), 0, "{resident} resident: two streamed side by side");
+            }
+        }
+    }
 }

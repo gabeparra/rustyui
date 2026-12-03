@@ -76,7 +76,7 @@ pub fn drop_host_blocks() {
 }
 
 /// RAM the kernel can still give, in bytes
-fn mem_available() -> usize {
+pub(crate) fn mem_available() -> usize {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<usize>().ok()))

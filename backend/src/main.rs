@@ -47,6 +47,7 @@ mod controlnet;
 mod brownian;
 mod gemma;
 mod graph;
+mod hostcopy;
 mod image;
 mod impact;
 mod kernels;
@@ -634,18 +635,34 @@ fn main() -> Result<()> {
         }
         Some("debug-ltx-te") => {
             // debug-ltx-te GEMMA.safetensors PROJ.safetensors PROMPT.json REF.safetensors
+            // The prompt is encoded three times, as the engine encodes one prompt after another:
+            // the first reads the weights from the file, the others find them in page-locked RAM
+            // (not with RUSTYUI_NO_PIN=1), and all three must give the same values
             let dev = candle_core::Device::new_cuda(0)?;
-            let t0 = Instant::now();
-            let g = gemma::Gemma::open(&PathBuf::from(args.get(2).context("gemma file")?))?;
-            let proj = unsafe { candle_core::safetensors::MmapedSafetensors::new(args.get(3).context("projection file")?)? };
+            let (gemma_file, proj_file) = (PathBuf::from(args.get(2).context("gemma file")?), PathBuf::from(args.get(3).context("projection file")?));
+            let g = gemma::Gemma::open(&gemma_file)?.keep_in_ram(&gemma_file, &dev);
+            let kept = gemma::Projection::open(&proj_file)?.keep_in_ram(&proj_file, &dev);
+            let proj = unsafe { candle_core::safetensors::MmapedSafetensors::new(&proj_file)? };
             let prompt: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(args.get(4).context("prompt json")?)?)?;
             let (ids, n) = g.tok.encode_padded(prompt["prompt"].as_str().context("prompt")?)?;
-            let hidden = g.hidden_states(&ids, n, &dev)?;
-            dev.synchronize()?;
-            let t1 = t0.elapsed().as_secs_f64();
-            let cond = gemma::ltx_project(&hidden, &proj, &dev)?;
-            dev.synchronize()?;
-            println!("gemma {t1:.2}s, total {:.2}s; hidden {:?} cond {:?}", t0.elapsed().as_secs_f64(), hidden.dims(), cond.dims());
+            let mut runs: Vec<(candle_core::Tensor, candle_core::Tensor)> = vec![];
+            for i in 0..3 {
+                let t0 = Instant::now();
+                let hidden = g.hidden_states(&ids, n, &dev)?;
+                dev.synchronize()?;
+                let t1 = t0.elapsed().as_secs_f64();
+                let cond = kept.project(&hidden, &dev)?;
+                dev.synchronize()?;
+                println!("run {i}: gemma {t1:.2}s, total {:.2}s; hidden {:?} cond {:?}", t0.elapsed().as_secs_f64(), hidden.dims(), cond.dims());
+                runs.push((hidden, cond));
+            }
+            for (i, (h, c)) in runs.iter().enumerate().skip(1) {
+                let differ = |a: &candle_core::Tensor, b: &candle_core::Tensor| -> Result<f32> {
+                    Ok(a.ne(b)?.to_dtype(candle_core::DType::F32)?.sum_all()?.to_scalar::<f32>()?)
+                };
+                println!("run {i} against run 0: {} hidden values and {} cond values differ", differ(h, &runs[0].0)?, differ(c, &runs[0].1)?);
+            }
+            let (hidden, cond) = runs.pop().context("no run")?;
             let refs = unsafe { candle_core::safetensors::MmapedSafetensors::new(args.get(5).context("reference")?)? };
             let rh = refs.load("hidden", &dev)?.squeeze(0)?;
             let rc = refs.load("cond", &dev)?;

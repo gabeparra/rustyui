@@ -610,8 +610,9 @@ impl Engine {
             (self.vae_dec, self.vae_enc, self.esrgan, self.sam3) = (None, None, None, None);
             (self.clip, self.unet, self.ltx_te) = (None, None, None);
             let t = Instant::now();
-            let g = gemma::Gemma::open(&files.0)?;
-            let proj = unsafe { MmapedSafetensors::new(&files.1)? };
+            // both keep what a prompt uploads in page-locked RAM between prompts (hostcopy.rs)
+            let g = gemma::Gemma::open(&files.0)?.keep_in_ram(&files.0, &self.dev);
+            let proj = gemma::Projection::open(&files.1)?.keep_in_ram(&files.1, &self.dev);
             self.timings.push(("load Gemma 3".into(), t.elapsed().as_secs_f64()));
             self.ltx_te = Some((key, g, proj));
             first = true;

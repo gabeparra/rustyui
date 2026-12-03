@@ -1897,10 +1897,14 @@ pub fn mark_pinned(start: usize, end: usize) {
 
 /// Undoes `mark_pinned`, once the copy stream has finished reading the range
 pub fn unmark_pinned(start: usize, end: usize) {
-    if let Ok(s) = copy_stream() {
-        let _ = unsafe { drv::stream::synchronize(s) };
+    // (a copy that lives until its thread ends is dropped among the thread's other locals, which
+    // may be gone by then: nothing is left to wait for or to unmark)
+    if let Ok(s) = COPY_STREAM.try_with(|c| c.get()) {
+        if s != 0 {
+            let _ = unsafe { drv::stream::synchronize(s as cusys::CUstream) };
+        }
     }
-    PINNED.with(|p| p.borrow_mut().retain(|r| *r != (start, end)));
+    let _ = PINNED.try_with(|p| p.borrow_mut().retain(|r| *r != (start, end)));
 }
 
 /// torch.randn(n) for a CUDA generator at (seed, offset), launched as torch launches it: blocks of

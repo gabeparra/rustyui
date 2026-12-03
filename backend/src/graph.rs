@@ -186,7 +186,7 @@ pub struct Engine {
     /// SAM3Segment's model, kept between graphs as the node's processor cache keeps it
     sam3: Option<Rc<crate::sam3::Sam3>>,
     /// Gemma 3 and the projection's checkpoint, kept between an LTX graph's prompts
-    ltx_te: Option<(String, crate::gemma::Gemma, candle_core::safetensors::MmapedSafetensors)>,
+    ltx_te: Option<(String, crate::gemma::Gemma, crate::gemma::Projection)>,
     embs: Embeddings,
     pub saved: Vec<PathBuf>,
     /// extra PNG text chunks for this graph's SaveImage (the request's extra_pnginfo)
@@ -2090,6 +2090,7 @@ impl Drop for Engine {
         let synced = self.dev.synchronize();
         // the LTX DiT's page-locked host copy goes with the engine (the server's idle release and /free)
         crate::ltx::drop_host_blocks();
+        crate::hostcopy::drop_all();
         eprintln!(
             "[engine] models off the card: dropped in {:.1} ms, synchronized {:.1} ms later{}",
             dropped * 1e3,

@@ -54,6 +54,7 @@ impl GemmaTokenizer {
 // ComfyUI repeats them to 16 heads first), torch's tanh GELU. The padding is not cosmetic: the
 // GEMMs' shapes and the attention's rows are the padded ones, and their sums round accordingly,
 // so the real tokens' states come out as ComfyUI's only when the pad tokens run too.
+use crate::hostcopy::{self, HostCopy};
 use crate::kernels;
 use candle_core::safetensors::MmapedSafetensors;
 use candle_core::{DType, Device, Tensor};
@@ -69,14 +70,31 @@ const EPS: f32 = 1e-6;
 pub struct Gemma {
     st: MmapedSafetensors,
     pub tok: GemmaTokenizer,
+    /// the layers' weights in page-locked RAM, kept from one prompt to the next (hostcopy.rs)
+    host: Option<std::rc::Rc<HostCopy>>,
+    /// tensors on their way to the card for the layer after the one running, by name
+    ahead: std::cell::RefCell<std::collections::HashMap<String, Tensor>>,
 }
 
-/// A tensor's stored bytes, untouched, as a u8 tensor on `dev`.
-fn raw_bytes(st: &MmapedSafetensors, name: &str, dev: &Device) -> Result<Tensor> {
-    let view = st.get(name).with_context(|| format!("gemma: no {name}"))?;
-    let data = view.data();
-    Ok(Tensor::from_raw_buffer(data, DType::U8, &[data.len()], &Device::Cpu)?.to_device(dev)?)
+impl Drop for Gemma {
+    /// a queued upload finishes before its memory can go back to the pool
+    fn drop(&mut self) {
+        let _ = kernels::wait_uploads();
+    }
 }
+
+/// The linears of a layer, under `model.layers.N.`
+const LINEARS: [&str; 7] =
+    ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"];
+/// A layer's norm weights, under `model.layers.N.`
+const NORMS: [&str; 6] = [
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+    "input_layernorm.weight",
+    "post_attention_layernorm.weight",
+    "pre_feedforward_layernorm.weight",
+    "post_feedforward_layernorm.weight",
+];
 
 /// ComfyUI's attention mask for a left-padded sequence of `t` tokens whose last `real` are the
 /// prompt: finfo(f32).min / 4 on the pad keys, plus the same above the diagonal (causal), so a pad
@@ -113,7 +131,60 @@ impl Gemma {
     pub fn open(path: &Path) -> Result<Self> {
         let st = unsafe { MmapedSafetensors::new(path) }.with_context(|| format!("open {}", path.display()))?;
         let proto = st.load("spiece_model", &Device::Cpu)?.to_vec1::<u8>()?;
-        Ok(Gemma { tok: GemmaTokenizer::from_proto(&proto)?, st })
+        Ok(Gemma { tok: GemmaTokenizer::from_proto(&proto)?, st, host: None, ahead: Default::default() })
+    }
+
+    /// The same with the layers' weights kept in page-locked RAM between prompts, when there is
+    /// RAM to spare: a prompt then uploads them from there, a layer ahead of the one that runs
+    pub fn keep_in_ram(mut self, path: &Path, dev: &Device) -> Self {
+        self.host = hostcopy::of("Gemma 3", path, |n| n.starts_with("model.layers.") || n == "model.norm.weight", dev);
+        self
+    }
+
+    /// Linear `p`'s quantisation (its `comfy_quant` entry; "" when it has none) and the tensors
+    /// its weight is made of, each with whether it is read as raw bytes
+    fn linear_parts(&self, p: &str) -> Result<(String, Vec<(String, bool)>)> {
+        let format = match self.st.get(&format!("{p}.comfy_quant")) {
+            Ok(v) => serde_json::from_slice::<serde_json::Value>(v.data())?["format"].as_str().unwrap_or("").to_string(),
+            Err(_) => String::new(),
+        };
+        let parts = match format.as_str() {
+            "nvfp4" => vec![(format!("{p}.weight"), true), (format!("{p}.weight_scale"), true), (format!("{p}.weight_scale_2"), false)],
+            "float8_e4m3fn" => vec![(format!("{p}.weight"), true), (format!("{p}.weight_scale"), false)],
+            "" => vec![(format!("{p}.weight"), false)],
+            other => anyhow::bail!("{p}: quantisation {other:?} is not implemented"),
+        };
+        Ok((format, parts))
+    }
+
+    /// Tensor `name` on the card: `raw` as its stored bytes (flat u8), else in the file's dtype
+    /// and shape. The one `prefetch` queued, or uploaded now and waited for.
+    fn tensor(&self, name: &str, raw: bool, dev: &Device) -> Result<Tensor> {
+        if let Some(t) = self.ahead.borrow_mut().remove(name) {
+            return Ok(t);
+        }
+        hostcopy::load(&self.st, self.host.as_deref(), name, raw, dev).with_context(|| format!("gemma: {name}"))
+    }
+
+    /// Queues every tensor layer `l` reads for the card. Called while the layer before it runs,
+    /// so with a page-locked copy the uploads overlap that layer's kernels; the layer itself
+    /// starts with `kernels::wait_uploads`.
+    fn prefetch(&self, l: usize, dev: &Device) -> Result<()> {
+        let p = format!("model.layers.{l}");
+        let mut parts = vec![];
+        for lin in LINEARS {
+            parts.extend(self.linear_parts(&format!("{p}.{lin}"))?.1);
+        }
+        parts.extend(NORMS.iter().map(|n| (format!("{p}.{n}"), false)));
+        if let Some(h) = &self.host {
+            // the first prompt reads the whole layer from the file at once, side by side
+            h.fill(&parts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())?;
+        }
+        for (name, raw) in parts {
+            let t = hostcopy::queue(&self.st, self.host.as_deref(), &name, raw, dev).with_context(|| format!("gemma: {name}"))?;
+            self.ahead.borrow_mut().insert(name, t);
+        }
+        Ok(())
     }
 
     /// A linear's weight as ComfyUI's text-encoder forward multiplies by it: dequantised straight
@@ -122,25 +193,20 @@ impl Gemma {
     fn linear(&self, p: &str, dev: &Device) -> Result<Tensor> {
         let name = format!("{p}.weight");
         let shape = self.st.get(&name)?.shape().to_vec();
-        let format = match self.st.get(&format!("{p}.comfy_quant")) {
-            Ok(v) => serde_json::from_slice::<serde_json::Value>(v.data())?["format"].as_str().unwrap_or("").to_string(),
-            Err(_) => String::new(),
-        };
-        match format.as_str() {
+        match self.linear_parts(p)?.0.as_str() {
             "nvfp4" => {
-                let q = raw_bytes(&self.st, &name, dev)?.reshape((shape[0], shape[1]))?;
-                let s = raw_bytes(&self.st, &format!("{p}.weight_scale"), dev)?;
-                let g = self.st.load(&format!("{p}.weight_scale_2"), dev)?.to_dtype(DType::F32)?.reshape(1)?;
+                let q = self.tensor(&name, true, dev)?.reshape((shape[0], shape[1]))?;
+                let s = self.tensor(&format!("{p}.weight_scale"), true, dev)?;
+                let g = self.tensor(&format!("{p}.weight_scale_2"), false, dev)?.to_dtype(DType::F32)?.reshape(1)?;
                 Ok(crate::kernels::dequant_nvfp4(&q, &s, &g)?)
             }
             "float8_e4m3fn" => {
-                let q = raw_bytes(&self.st, &name, dev)?.reshape((shape[0], shape[1]))?;
-                let s = self.st.load(&format!("{p}.weight_scale"), dev)?.to_dtype(DType::F32)?.reshape(1)?;
+                let q = self.tensor(&name, true, dev)?.reshape((shape[0], shape[1]))?;
+                let s = self.tensor(&format!("{p}.weight_scale"), false, dev)?.to_dtype(DType::F32)?.reshape(1)?;
                 Ok(crate::kernels::dequant_fp8(&q, &s)?)
             }
             // not quantised: bf16 in the file, widened
-            "" => Ok(self.st.load(&name, dev)?.to_dtype(DType::F32)?),
-            other => anyhow::bail!("{p}: quantisation {other:?} is not implemented"),
+            _ => Ok(self.tensor(&name, false, dev)?.to_dtype(DType::F32)?),
         }
     }
 
@@ -156,7 +222,7 @@ impl Gemma {
 
     /// A Gemma norm weight as ComfyUI uses it: (w + 1) rounded to bf16, then f32.
     fn norm(&self, name: &str, dev: &Device) -> Result<Tensor> {
-        let w = self.st.load(name, dev)?.to_dtype(DType::F32)?;
+        let w = self.tensor(name, false, dev)?.to_dtype(DType::F32)?;
         Ok((w + 1.0)?.to_dtype(DType::BF16)?.to_dtype(DType::F32)?)
     }
 
@@ -220,11 +286,21 @@ impl Gemma {
     pub fn hidden_states(&self, ids: &[u32], real: usize, dev: &Device) -> Result<Tensor> {
         let t = ids.len();
         anyhow::ensure!(real <= t, "gemma: {real} real tokens of {t}");
+        // nothing left over from a run that ended early (out of memory beside the DiT)
+        kernels::wait_uploads()?;
+        self.ahead.borrow_mut().clear();
         let mut x = self.embed(ids, dev)?;
         let mask = attention_mask(t, real, dev)?;
         let (global, local) = self.ropes(t, dev)?;
         let mut states = vec![];
+        self.prefetch(0, dev)?;
         for l in 0..LAYERS {
+            // this layer's weights are on the card before its kernels; the next layer's follow
+            // them on the copy stream while it runs
+            kernels::wait_uploads()?;
+            if l + 1 < LAYERS {
+                self.prefetch(l + 1, dev)?;
+            }
             states.push(x.narrow(0, t - real, real)?);
             x = self.layer(l, &x, &mask, if l % 6 == 5 { &global } else { &local }, dev)?;
         }
@@ -320,12 +396,36 @@ impl Gemma {
 /// after every op: each of the 49 states RMS-normalised per token, laid out hidden-major, then
 /// one linear to the video context (4096) and one to the audio context (2048).
 pub fn ltx_project(hidden: &Tensor, proj: &MmapedSafetensors, dev: &Device) -> Result<Tensor> {
-    ltx_project_as(hidden, proj, dev, true)
+    ltx_project_as(hidden, proj, None, dev, true)
 }
 
 /// The same projection all in f32 (weights widened), for when ComfyUI does not run it in bf16.
 pub fn ltx_project_f32(hidden: &Tensor, proj: &MmapedSafetensors, dev: &Device) -> Result<Tensor> {
-    ltx_project_as(hidden, proj, dev, false)
+    ltx_project_as(hidden, proj, None, dev, false)
+}
+
+/// The LTX-2.3 text-projection file as a prompt reads it: its two linears (2.3 GB) kept in
+/// page-locked RAM between prompts when there is RAM to spare, like Gemma's layers
+pub struct Projection {
+    st: MmapedSafetensors,
+    host: Option<std::rc::Rc<HostCopy>>,
+}
+
+impl Projection {
+    pub fn open(path: &Path) -> Result<Self> {
+        let st = unsafe { MmapedSafetensors::new(path) }.with_context(|| format!("open {}", path.display()))?;
+        Ok(Projection { st, host: None })
+    }
+
+    pub fn keep_in_ram(mut self, path: &Path, dev: &Device) -> Self {
+        self.host = hostcopy::of("the text projection", path, |n| n.starts_with("text_embedding_projection."), dev);
+        self
+    }
+
+    /// `ltx_project` on the hidden states of a prompt
+    pub fn project(&self, hidden: &Tensor, dev: &Device) -> Result<Tensor> {
+        ltx_project_as(hidden, &self.st, self.host.as_deref(), dev, true)
+    }
 }
 
 /// The two linears' inputs in the bf16 projection, (T, 188160) each as bf16 values in f32
@@ -342,7 +442,7 @@ pub fn ltx_projection_inputs(hidden: &Tensor) -> Result<(Tensor, Tensor)> {
     Ok((scaled(4096)?, scaled(2048)?))
 }
 
-fn ltx_project_as(hidden: &Tensor, proj: &MmapedSafetensors, dev: &Device, half: bool) -> Result<Tensor> {
+fn ltx_project_as(hidden: &Tensor, proj: &MmapedSafetensors, host: Option<&HostCopy>, dev: &Device, half: bool) -> Result<Tensor> {
     if !half {
         let (layers, t, h) = hidden.dims3()?;
         let x = hidden.permute((1, 2, 0))?.contiguous()?;
@@ -367,8 +467,8 @@ fn ltx_project_as(hidden: &Tensor, proj: &MmapedSafetensors, dev: &Device, half:
     let xn = bf(x.broadcast_mul(&r)?)?.reshape((t, h * layers))?;
     let mut outs = vec![];
     for (which, dim) in [("video", 4096usize), ("audio", 2048usize)] {
-        let w = proj.load(&format!("text_embedding_projection.{which}_aggregate_embed.weight"), dev)?;
-        let b = proj.load(&format!("text_embedding_projection.{which}_aggregate_embed.bias"), dev)?;
+        let w = hostcopy::load(proj, host, &format!("text_embedding_projection.{which}_aggregate_embed.weight"), false, dev)?;
+        let b = hostcopy::load(proj, host, &format!("text_embedding_projection.{which}_aggregate_embed.bias"), false, dev)?;
         anyhow::ensure!(w.dim(0)? == dim, "{which} projection is {} wide, not {dim}", w.dim(0)?);
         let s = Tensor::new((dim as f64 / h as f64).sqrt() as f32, dev)?;
         let xs = xn.broadcast_mul(&s)?.to_dtype(DType::BF16)?;

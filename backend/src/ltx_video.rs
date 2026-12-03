@@ -43,10 +43,10 @@ pub fn audio_latents(frames: usize, fps: f64) -> usize {
 /// CLIPTextEncode with LTXAVTextEncoderLoader's CLIP: the prompt through Gemma 3's 49 hidden states
 /// and the text projection, (1, L, 6144) bf16, as the DiT receives it before its connectors (bf16
 /// values held in f32 until then; the connectors take them in bf16, as ComfyUI hands them over)
-pub fn encode_prompt(g: &gemma::Gemma, proj: &MmapedSafetensors, prompt: &str, dev: &Device) -> Result<Tensor> {
+pub fn encode_prompt(g: &gemma::Gemma, proj: &gemma::Projection, prompt: &str, dev: &Device) -> Result<Tensor> {
     let (ids, n) = g.tok.encode_padded(prompt)?;
     let hidden = g.hidden_states(&ids, n, dev)?;
-    let projected = gemma::ltx_project(&hidden, proj, dev)?;
+    let projected = proj.project(&hidden, dev)?;
     Ok(if projected.rank() == 2 { projected.unsqueeze(0)? } else { projected }.to_dtype(DType::BF16)?)
 }
 
@@ -121,7 +121,7 @@ fn generate(o: &T2v, start: Option<(&Path, f64)>, models: &Path) -> Result<PathB
 
     // the text: Gemma 3's 49 hidden states, projected, through the connectors
     let g = gemma::Gemma::open(&models.join("text_encoders/gemma_3_12B_it_fp4_mixed.safetensors"))?;
-    let proj = unsafe { MmapedSafetensors::new(models.join("checkpoints/ltx-2.3-text-projection.safetensors"))? };
+    let proj = gemma::Projection::open(&models.join("checkpoints/ltx-2.3-text-projection.safetensors"))?;
     let projected = encode_prompt(&g, &proj, &o.prompt, &dev)?;
     drop((g, proj));
     let st = unsafe { MmapedSafetensors::new(models.join("checkpoints/ltx-2.3-distilled.safetensors"))? };

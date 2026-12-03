@@ -33,7 +33,7 @@ fn mmap_load() -> bool {
 
 /// Each tensor's byte range in a safetensors file, from its header: (8 + header length + begin,
 /// 8 + header length + end) for its data_offsets [begin, end)
-fn byte_ranges(f: &std::fs::File) -> Result<HashMap<String, (u64, u64)>> {
+pub(crate) fn byte_ranges(f: &std::fs::File) -> Result<HashMap<String, (u64, u64)>> {
     use std::os::unix::fs::FileExt;
     let mut n = [0u8; 8];
     f.read_exact_at(&mut n, 0)?;

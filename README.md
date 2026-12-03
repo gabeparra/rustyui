@@ -209,7 +209,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 |---|---|
 | `CheckpointLoaderSimple` | SDXL checkpoints |
 | `LoraLoader`, `LoraLoaderModelOnly` | any number, each at its own strength |
-| `CLIPSetLastLayer`, `CLIPTextEncode`, `ConditioningConcat` | `(word:1.2)` weights, `embedding:name`, ComfyUI's 77-token chunks |
+| `CLIPSetLastLayer`, `CLIPTextEncode`, `ConditioningConcat`, `ConditioningAverage` | `(word:1.2)` weights, `embedding:name`, ComfyUI's 77-token chunks; two prompts of different lengths average as ComfyUI cuts or pads them |
 | `CLIPTextEncodeSDXL` | a prompt for CLIP-G and one for CLIP-L (the shorter padded with the empty prompt's chunks), and the size, crop and target size SDXL is conditioned on |
 | `EmptyLatentImage`, `VAEEncode`, `VAEDecode` | |
 | `KSampler`, `KSamplerAdvanced` | samplers `euler`, `euler_ancestral`, `euler_ancestral_cfg_pp`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_2m_sde_gpu`, `er_sde`; schedulers `simple`, `normal`, `karras`, `sgm_uniform`, `beta`; denoise below 1; the advanced node's start and end steps, noise off and leftover noise, for passes that hand a latent on |

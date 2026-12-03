@@ -6347,5 +6347,57 @@
    "extend canvas",
    "expand image"
   ]
+ },
+ "ConditioningAverage": {
+  "input": {
+   "required": {
+    "conditioning_to": [
+     "CONDITIONING"
+    ],
+    "conditioning_from": [
+     "CONDITIONING"
+    ],
+    "conditioning_to_strength": [
+     "FLOAT",
+     {
+      "default": 1.0,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "conditioning_to",
+    "conditioning_from",
+    "conditioning_to_strength"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "CONDITIONING"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "CONDITIONING"
+  ],
+  "name": "ConditioningAverage",
+  "display_name": "Conditioning (Average)",
+  "description": "",
+  "python_module": "nodes",
+  "category": "model/conditioning/transform",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "search_aliases": [
+   "blend prompts",
+   "interpolate conditioning",
+   "mix prompts",
+   "style fusion",
+   "weighted blend"
+  ]
  }
 }

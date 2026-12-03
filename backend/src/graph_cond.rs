@@ -2,8 +2,8 @@
 //! ComfyUI's SolidMask, MaskComposite, FeatherMask, MaskToImage, ImageToMask and InvertMask
 //! (comfy_extras/nodes_mask.py), CreateHookLora, CreateHookLoraModelOnly, CombineHooks2,
 //! SetClipHooks, ConditioningSetProperties and ConditioningSetPropertiesAndCombine
-//! (comfy_extras/nodes_hooks.py with comfy/hooks.py), ConditioningCombine and ConditioningSetMask
-//! (nodes.py), ControlNetLoader and ControlNetApplyAdvanced (nodes.py) and SetUnionControlNetType
+//! (comfy_extras/nodes_hooks.py with comfy/hooks.py), ConditioningCombine, ConditioningAverage and
+//! ConditioningSetMask (nodes.py), ControlNetLoader and ControlNetApplyAdvanced (nodes.py) and SetUnionControlNetType
 //! (comfy_extras/nodes_controlnet.py). The sampler's side of masks, hooks and controls is graph.rs's
 //! MultiCondDenoiser, the hooked weights model.rs's Patching, the ControlNet controlnet.rs.
 
@@ -24,6 +24,7 @@ pub const COND_NODES: &[&str] = &[
     "ConditioningSetProperties",
     "ConditioningSetPropertiesAndCombine",
     "ConditioningCombine",
+    "ConditioningAverage",
     "ConditioningSetMask",
     "ControlNetLoader",
     "SetUnionControlNetType",
@@ -274,6 +275,46 @@ impl Engine {
                 let a = self.cond_in(inp, "conditioning_1", class)?;
                 let b = self.cond_in(inp, "conditioning_2", class)?;
                 vec![Val::Cond(Rc::new(a.iter().chain(b.iter()).cloned().collect()))]
+            }
+            "ConditioningAverage" => {
+                // nodes.py addWeighted: each prompt of conditioning_to times the strength plus the
+                // first prompt of conditioning_from (cut, or padded with zeros, to its length) times
+                // 1 - strength, each product rounded to f32 before the sum as torch.mul and + round
+                // them on ComfyUI's CPU tensors (the Python float strength made f32 first); the
+                // pooled outputs the same way, and the rest of conditioning_to's settings kept
+                let to = self.cond_in(inp, "conditioning_to", class)?;
+                let from = self.cond_in(inp, "conditioning_from", class)?;
+                let s = self.float_arg(inp, "conditioning_to_strength")?;
+                let (ka, kb) = (s as f32, (1.0 - s) as f32);
+                let first = from.first().context("ConditioningAverage: conditioning_from holds no prompt")?;
+                let mix = |x: &Tensor, y: &Tensor| -> Result<Tensor> {
+                    anyhow::ensure!(x.dims() == y.dims(), "ConditioningAverage: shapes {:?} and {:?}", x.dims(), y.dims());
+                    let xv: Vec<f32> = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                    let yv: Vec<f32> = y.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                    let v: Vec<f32> = xv.iter().zip(&yv).map(|(&p, &q)| p * ka + q * kb).collect();
+                    Ok(Tensor::from_vec(v, x.dims(), &dev)?)
+                };
+                let (fb, fnum, fd) = first.cond.dims3()?;
+                let out = to
+                    .iter()
+                    .map(|c| {
+                        let (b, n, d) = c.cond.dims3()?;
+                        anyhow::ensure!(
+                            fb == b && fd == d,
+                            "ConditioningAverage: a prompt of shape {:?} averaged with one of {:?} is not implemented",
+                            c.cond.dims(),
+                            first.cond.dims()
+                        );
+                        let t0 = if fnum >= n {
+                            first.cond.narrow(1, 0, n)?
+                        } else {
+                            let zeros = Tensor::zeros((fb, n - fnum, d), first.cond.dtype(), &dev)?;
+                            Tensor::cat(&[&first.cond, &zeros], 1)?
+                        };
+                        Ok(Cond { cond: mix(&c.cond, &t0)?, pooled: mix(&c.pooled, &first.pooled)?, props: c.props.clone() })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                vec![Val::Cond(Rc::new(out))]
             }
             "ConditioningSetMask" => {
                 let conds = self.cond_in(inp, "conditioning", class)?;

@@ -21,7 +21,8 @@ Options:
   --comfy DIR          the ComfyUI checkout to compare against (required)
   --comfy-python PY    the Python ComfyUI runs with (default: DIR/.venv/bin/python, DIR/venv/bin/python, else this one)
   --comfy-args "..."   more arguments for ComfyUI's main.py
-  --rustyui "CMD"      how rustyui-backend is started (default: target/release/rustyui-backend); a
+  --comfy-hashseed N   PYTHONHASHSEED for ComfyUI (default 0; "random" leaves it as it is)
+  --rustyui "CMD"     how rustyui-backend is started (default: target/release/rustyui-backend); a
                        wrapper works too: --rustyui "dev/run.sh target-dev/release/rustyui-backend"
   --models DIR         rustyui's models folder (default: DIR/models); LoadImage reads DIR/../input
   --set NAME=VALUE     give every input called NAME this value (ckpt_name, lora_name, model_name, ...)
@@ -34,6 +35,15 @@ Options:
 Before each turn the model files the graph names are read once, so both engines start with them in
 the page cache: an engine that keeps a 40 GB model in its own memory pushes the file's pages out,
 and the next turn would pay for reading it from the disk again.
+
+ComfyUI runs a graph's output nodes in the order of a Python set of their ids, which changes with
+every start unless PYTHONHASHSEED is fixed, so the check fixes it. A cold run can still differ by
+that order: the first sampler to run on a model takes its sigmas on the CPU, the later ones on the
+card, and with the normal and sgm_uniform schedules the two are an ulp apart at some steps. When
+the engines ran their samplers in different orders and every output that differs in a cold run
+comes after a sampler on one of those schedules that was first on its model in one engine only,
+the table counts it apart, as the sampler order, and it does not fail the check. Warm runs must
+match either way.
 
 Leave the card alone while it runs: a run during which another program's memory on the card moved
 by more than 200 MiB is marked, and the table says it is not a valid measurement. rustyui asks a
@@ -100,6 +110,61 @@ def prepare(path, sets):
     return name, g, seeds, prompt
 
 
+def sampler_map(g):
+    """each sampler's [scheduler, model], the model named by the loader its model input comes from,
+    and for each node the samplers it comes after"""
+    def root(k):  # back along the model (and guider) inputs to the loader
+        seen = set()
+        while k in g and k not in seen:
+            seen.add(k)
+            up = [v[0] for f, v in g[k]["inputs"].items() if f in ("model", "guider") and isinstance(v, list)]
+            if not up:
+                break
+            k = str(up[0])
+        return k
+
+    info = {}
+    for k, n in g.items():
+        if n.get("class_type") in SAMPLERS:
+            sch = n["inputs"].get("scheduler")
+            if not isinstance(sch, str) and isinstance(n["inputs"].get("sigmas"), list):  # SamplerCustom: BasicScheduler
+                sch = g.get(str(n["inputs"]["sigmas"][0]), {}).get("inputs", {}).get("scheduler")
+            loader = g.get(root(k), {}).get("inputs", {})
+            info[k] = [sch if isinstance(sch, str) else None, str(loader.get("ckpt_name") or loader.get("unet_name") or root(k))]
+    after = {}
+    for k in g:
+        todo, seen = [k], set()
+        while todo:
+            x = todo.pop()
+            if x in seen or x not in g:
+                continue
+            seen.add(x)
+            todo += [str(v[0]) for v in g[x]["inputs"].values() if isinstance(v, list) and len(v) == 2]
+        after[k] = sorted(s for s in seen if s in info)
+    return info, after
+
+
+def order_effect(c, r, nodes):
+    """for a cold run whose outputs `nodes` differ: the two engines' sampler orders when they explain
+    every difference (see above), else None"""
+    info, after = c.get("samplers"), c.get("after")
+    if not info or c.get("sampler_order") is None or r.get("sampler_order") is None:
+        return None
+
+    def cpu(order):  # the samplers that were first on their model, so took their sigmas on the CPU
+        models, first = set(), set()
+        for s in order:
+            if s in info and info[s][1] not in models:
+                models.add(info[s][1])
+                first.add(s)
+        return first
+
+    moved = {s for s in cpu(c["sampler_order"]) ^ cpu(r["sampler_order"]) if info[s][0] in ("normal", "sgm_uniform")}
+    if moved and nodes and all(moved & set(after.get(n, [])) for n in nodes):
+        return "ComfyUI ran %s, rustyui %s" % (" ".join(c["sampler_order"]), " ".join(r["sampler_order"]))
+    return None
+
+
 def model_files(g, folders):
     """the files a graph's inputs name, found in any subfolder of the models folders"""
     names = {v for n in g.values() for v in n["inputs"].values() if isinstance(v, str) and "." in v and "\n" not in v}
@@ -115,11 +180,13 @@ def start(engine, a, logf):
     if engine == "comfy":
         cmd = [a.comfy_python, "main.py", "--listen", "127.0.0.1", "--port", str(PORT["comfy"]),
                "--output-directory", out + "/comfy_out", "--temp-directory", out + "/comfy_temp"] + shlex.split(a.comfy_args)
-        cwd = a.comfy
+        cwd, env = a.comfy, dict(os.environ)
+        if a.comfy_hashseed != "random":
+            env["PYTHONHASHSEED"] = a.comfy_hashseed
     else:
         cmd = shlex.split(a.rustyui) + ["serve", "--listen", "127.0.0.1:%d" % PORT["rusty"], "--models", a.models, "--out", out + "/rusty_out"]
-        cwd = REPO
-    return subprocess.Popen(cmd, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        cwd, env = REPO, None
+    return subprocess.Popen(cmd, cwd=cwd, env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def stop(p):
@@ -186,7 +253,11 @@ async def run_graph(aiohttp, sess, base, g, label, cid, limit):
             steps.setdefault(str(v[0]), {"max": v[2], "t": {}})["t"].setdefault(v[1], t)
     # a sampler's steps alone: the time from its first step's end to its last, scaled to all its steps
     alone = sum((s["t"][s["max"]] - s["t"][1]) / (s["max"] - 1) * s["max"] for s in steps.values() if s["max"] and s["max"] > 1 and 1 in s["t"] and s["max"] in s["t"])
-    return {"label": label, "graph_s": round(done - t_sub, 3), "t_done": done, "steps_s": round(alone, 3) if alone else None,
+    order = []  # the samplers in the order they started
+    for t, k, v in ev:
+        if k == "exec" and g.get(str(v), {}).get("class_type") in SAMPLERS and str(v) not in order:
+            order.append(str(v))
+    return {"label": label, "graph_s": round(done - t_sub, 3), "t_done": done, "steps_s": round(alone, 3) if alone else None, "sampler_order": order,
             "status": out.get("status", {}).get("status_str") if out else "no history", "error": failed, "outputs": out.get("outputs") if out else None}
 
 
@@ -270,13 +341,15 @@ async def turn(a, path, engine, cyc, measured=True):
     moved = [[pid, (apps0.get(pid) or apps1.get(pid))[0]] for pid in set(apps0) | set(apps1)
              if pid in apps0 and pid in apps1 and abs(apps1[pid][1] - apps0[pid][1]) > 200]
     peak = max([int(l) for l in open("%s/logs/%s.smi" % (a.out, tag)) if l.strip().isdigit()] or [0]) if smi else 0
+    samplers, after = sampler_map(g0)
     for r in runs:
         r.pop("t_done", None)
         print("  %-6s %s %-11s %s %.2f s%s%s" % (engine, name, r["label"], r["status"], r.get("graph_s", -1),
                                                 "  DISTURBED by %s" % moved if moved else "", ("  " + str(r["error"])[:300]) if r.get("error") else ""), flush=True)
         if measured:
             with open(a.out + "/results.jsonl", "a") as f:
-                f.write(json.dumps(dict(r, graph=name, engine=engine, cycle=cyc, vram_over_base=max(0, peak - vram0), disturbed=moved)) + "\n")
+                f.write(json.dumps(dict(r, graph=name, engine=engine, cycle=cyc, vram_over_base=max(0, peak - vram0), disturbed=moved,
+                                        samplers=samplers, after=after)) + "\n")
     if any(r["status"] != "success" for r in runs):
         sys.exit("a run failed, see " + logp)
 
@@ -304,10 +377,10 @@ def report(out):
 
     def files(r):
         d = out + ("/rusty_out" if r["engine"] == "rusty" else "/comfy_out")
-        # each node's files in the node ids' order, so the two engines' lists pair up; a preview is
-        # the copy `turn` kept of it
-        return [x.get("kept") or "%s/%s/%s" % (d, x.get("subfolder", ""), x["filename"])
-                for _, o in sorted((r.get("outputs") or {}).items())
+        # (node, file) for each node's files in the node ids' order, so the two engines' lists pair
+        # up; a preview is the copy `turn` kept of it
+        return [(node, x.get("kept") or "%s/%s/%s" % (d, x.get("subfolder", ""), x["filename"]))
+                for node, o in sorted((r.get("outputs") or {}).items())
                 for v in o.values() if isinstance(v, list) for x in v if isinstance(x, dict) and "filename" in x]
 
     def by_key(engine):
@@ -316,21 +389,28 @@ def report(out):
     ref, candidate = by_key("comfy"), by_key("rusty")
     diff = {}
     for key in sorted(ref.keys() | candidate.keys()):
-        d = diff.setdefault(key[0], {"pairs": 0, "same": 0, "values": 0, "of": 0, "missing": 0})
+        d = diff.setdefault(key[0], {"pairs": 0, "same": 0, "values": 0, "of": 0, "missing": 0, "order": []})
         c, r = ref.get(key), candidate.get(key)
         if not c or not r or c["status"] != "success" or r["status"] != "success":
             d["missing"] += 1
             continue
         fa, fb = (files(c) if c else []), files(r)
-        if not fa or len(fa) != len(fb) or not all(os.path.exists(p) for p in fa + fb):
+        if not fa or len(fa) != len(fb) or not all(os.path.exists(p) for _, p in fa + fb):
             d["missing"] += 1
             continue
         n = size = 0
-        for pa, pb in zip(fa, fb):
+        nodes = set()
+        for (node, pa), (_, pb) in zip(fa, fb):
             for x, y in zip(values(pa), values(pb)):
-                n += int((x != y).sum()) if x.shape == y.shape else max(x.size, y.size)
-                size += max(x.size, y.size)
-        d["pairs"], d["same"], d["values"], d["of"] = d["pairs"] + 1, d["same"] + (n == 0), d["values"] + n, d["of"] + size
+                m = int((x != y).sum()) if x.shape == y.shape else max(x.size, y.size)
+                n, size = n + m, size + max(x.size, y.size)
+                if m:
+                    nodes.add(node)
+        why = order_effect(c, r, nodes) if n and key[2] == "cold" else None
+        if why:
+            d["order"].append((key[1], n, ", ".join(sorted(nodes)), why))
+            n = 0
+        d["pairs"], d["same"], d["values"], d["of"] = d["pairs"] + 1, d["same"] + (n == 0 and not why), d["values"] + n, d["of"] + size
 
     def medians(graph, engine):
         res = []
@@ -351,9 +431,14 @@ def report(out):
         ratios = [b[0] / a[0] for a, b in zip(mc, mr) if a[0] and b[0]]
         peak = lambda e: max([r["vram_over_base"] for r in rows if r["graph"] == graph and r["engine"] == e] or [0])
         bad = bad or d["values"] > 0 or d["missing"] > 0 or d["pairs"] == 0
-        print("| %s | %d of %d%s | %d of %d | %s | %d MiB | %d MiB |" % (
-            graph, d["values"], d["of"], (" (%d pairs missing)" % d["missing"]) if d["missing"] else "", d["same"], d["pairs"],
+        print("| %s | %d of %d%s%s | %d of %d | %s | %d MiB | %d MiB |" % (
+            graph, d["values"], d["of"], (" (%d pairs missing)" % d["missing"]) if d["missing"] else "",
+            (" (cold runs by sampler order: %d)" % len(d["order"])) if d["order"] else "", d["same"], d["pairs"],
             ("%.2f" % max(ratios)) if ratios else "-", peak("comfy"), peak("rusty")))
+    for graph, d in diff.items():
+        for cyc, n, nodes, why in d["order"]:
+            print("\n%s turn %d, cold: %d values differ in %s, all after a normal or sgm_uniform sampler that ran first on its "
+                  "model in one engine only (%s); not counted as a difference" % (graph, cyc, n, nodes, why))
     fmt = lambda m: "-" if m[0] is None else "%.3f (%s)" % (m[0], ", ".join("%.2f" % x for x in m[1]))
     for graph in diff:
         mc, mr = medians(graph, "comfy"), medians(graph, "rusty")
@@ -370,6 +455,7 @@ def main():
     ap.add_argument("--comfy")
     ap.add_argument("--comfy-python")
     ap.add_argument("--comfy-args", default="")
+    ap.add_argument("--comfy-hashseed", default="0")
     ap.add_argument("--rustyui", default="target/release/rustyui-backend")
     ap.add_argument("--models")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")

@@ -562,7 +562,9 @@ which changes with every start (string hashes are randomized per process), and t
 `sgm_uniform` schedules take their sigmas on the CPU until a model has sampled and on the card after,
 an ulp apart at some steps. So on a cold start, the first sampler on one of those schedules matches
 ComfyUI's picture when ComfyUI happens to run it first as well (rustyui runs output nodes in the same
-order at every start); every later run on a server matches either way (2026-12-03).
+order at every start); every later run on a server matches either way (2026-12-03). `dev/check.py`
+starts ComfyUI with `PYTHONHASHSEED=0`, so its order repeats from one check to the next, and counts
+a cold run that differs only through this order apart from real differences.
 
 | Piece | How rustyui runs it |
 |---|---|

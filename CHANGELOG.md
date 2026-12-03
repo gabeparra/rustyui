@@ -74,7 +74,9 @@ All notable changes to rustyui are listed here. The format follows
   against 12.5 s for a new seed and 13.0 s against 14.0 s for a new prompt (it trailed at 15.4 s),
   and its 8 steps 9.46 s (10.46 s before; ComfyUI 8.98 s).
 - `dev/check.py` reads each graph's model files into the page cache before every turn, compares
-  PreviewImage's pictures, and counts only the samplers' progress as sampling steps.
+  PreviewImage's pictures, and counts only the samplers' progress as sampling steps. It starts
+  ComfyUI with a fixed `PYTHONHASHSEED` (`--comfy-hashseed`), records the order each engine ran its
+  samplers in, and counts a cold run that differs only through that order apart, without failing.
 - `debug-passes` checks the fast kernels bit for bit against the forms they replace.
 
 ### In progress

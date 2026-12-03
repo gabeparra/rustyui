@@ -6816,5 +6816,49 @@
   "output_node": false,
   "has_intermediate_output": false,
   "search_aliases": []
+ },
+ "RepeatLatentBatch": {
+  "input": {
+   "required": {
+    "samples": [
+     "LATENT"
+    ],
+    "amount": [
+     "INT",
+     {
+      "default": 1,
+      "min": 1,
+      "max": 64
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples",
+    "amount"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "name": "RepeatLatentBatch",
+  "display_name": "Repeat Latent Batch",
+  "description": "",
+  "python_module": "nodes",
+  "category": "model/latent/batch",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "search_aliases": [
+   "duplicate latent",
+   "clone latent"
+  ]
  }
 }

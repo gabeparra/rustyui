@@ -22,6 +22,7 @@ All notable changes to rustyui are listed here. The format follows
   `LatentBlend`, `LatentAdd`, `LatentSubtract` and `LatentMultiply`, checked against ComfyUI.
 - `LatentAdd` and `LatentSubtract` of two latent sizes, the second resized as ComfyUI resizes it.
 - `ConditioningSetTimestepRange` for SDXL, checked against ComfyUI.
+- `RepeatLatentBatch`, checked against ComfyUI.
 - `KSamplerAdvanced` for SDXL: start and end steps, noise off and leftover noise, as two-pass
   workflows use it.
 - LTX-2.3: `LTXVAddGuide`'s `attention_mask` and IC-LoRA parameters (`GetICLoRAParameters`, an

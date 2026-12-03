@@ -3,8 +3,8 @@
 //! ImagePadForOutpaint (nodes.py), ImageCrop, RepeatImageBatch, ImageFlip and ImageRotate
 //! (comfy_extras/nodes_images.py), PrimitiveString, PrimitiveInt, PrimitiveFloat and
 //! PrimitiveBoolean (comfy_extras/nodes_primitive.py), LatentComposite, LatentFlip, LatentRotate,
-//! LatentCrop and LatentBlend (nodes.py), and LatentAdd, LatentSubtract and LatentMultiply
-//! (comfy_extras/nodes_latent.py).
+//! LatentCrop, LatentBlend and RepeatLatentBatch (nodes.py), and LatentAdd, LatentSubtract and
+//! LatentMultiply (comfy_extras/nodes_latent.py).
 //!
 //! ComfyUI holds an IMAGE as f32 on the CPU, (N, H, W, C). Here it is (N, C, H, W) on the card;
 //! what these nodes compute is the same f32 arithmetic either way, or no arithmetic at all.
@@ -36,6 +36,7 @@ pub const IMAGE_NODES: &[&str] = &[
     "LatentAdd",
     "LatentSubtract",
     "LatentMultiply",
+    "RepeatLatentBatch",
 ];
 
 /// rot90 over the last two dimensions of an (n, c, h, w) value, from the width axis towards the
@@ -432,6 +433,22 @@ impl Engine {
                     }
                 };
                 let out = out.contiguous()?;
+                vec![match mask {
+                    Some(m) => Val::MaskedLatent(out, m),
+                    None => Val::Latent(out),
+                }]
+            }
+            "RepeatLatentBatch" => {
+                // nodes.py: the samples repeated `amount` times along the batch; a noise mask of one
+                // picture stays as it is (the sampler repeats it to the batch). rustyui's latents
+                // carry no batch_index (only LatentFromBatch and LatentBatch set one), so there is
+                // none to extend
+                let (z, mask) = self.sdxl_latent(inp, "samples", class)?;
+                let amount = self.int_arg(inp, "amount")?.max(1);
+                if let Some(m) = &mask {
+                    anyhow::ensure!(m.dim(0)? == 1, "RepeatLatentBatch: a noise mask of {} pictures is not implemented yet", m.dim(0)?);
+                }
+                let out = z.repeat((amount, 1, 1, 1))?;
                 vec![match mask {
                     Some(m) => Val::MaskedLatent(out, m),
                     None => Val::Latent(out),

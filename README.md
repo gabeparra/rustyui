@@ -41,8 +41,8 @@ capability 8.9, mostly an RTX 4090 and an RTX 4070 Ti SUPER); other setups are u
   ControlNet and the other nodes listed under [Supported nodes](#supported-nodes)), ComfyUI's API,
   the editor, and the LTX-2.3 workflows described under
   [How it matches ComfyUI](#how-it-matches-comfyui), checked against ComfyUI as described there.
-- **Partial:** LTX-2.3 (CFG above 1 does not run with guides yet; `t2v` from the command line is
-  silent; the published fp8 DiT runs but does not match ComfyUI, the bf16 one does) and Anima (implemented, not yet checked against ComfyUI).
+- **Partial:** LTX-2.3 (`t2v` from the command line is silent; the published fp8 DiT runs but
+  does not match ComfyUI, the bf16 one does) and Anima (implemented, not yet checked against ComfyUI).
 - **Not there yet:** other model families (SD 1.5, SD3, Flux and so on), any node not listed, and
   anything that is not Linux and NVIDIA. See [Limitations and roadmap](#limitations-and-roadmap).
 - There are no release binaries; it is built from source. Expect rough edges and changes.
@@ -152,7 +152,7 @@ pass. Change `ckpt_name` and `lora_name` to files you have.
 | Depth Anything V2 (Small, Base, Large) | Supported, as comfyui_controlnet_aux's preprocessor |
 | SAM 3 | Supported, as ComfyUI-RMBG's SAM3Segment |
 | RIFE 4.7 and 4.9 | Supported, as ComfyUI-Frame-Interpolation's RIFE VFI |
-| LTX-2.3 audio-video (distilled DiT, Gemma 3 text encoder, video and audio VAEs, latent upscalers) | In progress: the workflows below match ComfyUI; CFG above 1 with guides does not run yet |
+| LTX-2.3 audio-video (distilled DiT, Gemma 3 text encoder, video and audio VAEs, latent upscalers) | In progress: the workflows below match ComfyUI; the fp8 DiT does not yet |
 | Anima (DiT, Qwen3-0.6B text encoder, Wan 2.1 VAE) | In progress: implemented, not yet checked against ComfyUI |
 | Gemma 3 instruct, GGUF | Optional, for the prompt writer only |
 
@@ -252,7 +252,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `LTXVImgToVideo`, `LTXVImgToVideoInplace`, `LTXVPreprocess` | |
 | `LTXVAddGuide`, `LTXVCropGuides` | one picture per guide. Not yet: `attention_mask`, IC-LoRA parameters |
 | `ModelSamplingLTXV`, `LTXVScheduler`, `ManualSigmas`, `RandomNoise`, `KSamplerSelect` | `euler`, `euler_ancestral` |
-| `CFGGuider`, `LTXVDualCFGGuider`, `SamplerCustomAdvanced` | CFG above 1 runs batched, as ComfyUI's server does; not yet with guides |
+| `CFGGuider`, `LTXVDualCFGGuider`, `SamplerCustomAdvanced` | CFG above 1 runs batched, as ComfyUI's server does, guides included |
 | `LatentUpscaleModelLoader`, `LTXVLatentUpsampler` | the x2 spatial and temporal upscalers |
 | `VAEDecode`, `LTXVAudioVAEDecode` | |
 | `CreateVideo`, `SaveVideo` | sRGB, 8 bit; H.264 and AAC in an MP4, with the graph inside |
@@ -570,8 +570,9 @@ kernel, built from torch's source), the text projection and connectors, the 48-b
 samplers, image-to-video conditioning, guides, LoRAs folded as DynamicVRAM folds them, the
 streaming video VAE, the latent upscalers, and the audio VAE and vocoder. A three-pass
 image-to-video workflow (five LoRAs, a guide, both latent upscalers, sound) gives ComfyUI's MP4 to
-the byte: every frame, every H.264 and AAC packet, and on the way every node's output. CFG above 1
-with guides is next.
+the byte: every frame, every H.264 and AAC packet, and on the way every node's output. So does a
+guide at CFG above 1, with `CFGGuider` or `LTXVDualCFGGuider` (the negative and the prompt as one
+batch through the guide-masked attention, as ComfyUI's server runs them).
 
 ## Performance
 
@@ -715,8 +716,8 @@ download instructions for Intel MKL, Intel IPP ICV and PyAV's FFmpeg.
 - Only the nodes listed above. There is no Python host: custom nodes are ported to Rust one at a
   time, each as its pack defines it, and a graph with a node not ported yet is refused, with the
   node's name.
-- LTX-2.3: CFG above 1 does not run with guides yet; `LTXVAddGuide` takes one picture and no
-  `attention_mask` or IC-LoRA parameters; `t2v` from the command line is silent.
+- LTX-2.3: `LTXVAddGuide` takes one picture and no `attention_mask` or IC-LoRA parameters; `t2v`
+  from the command line is silent.
 - Exactness is checked against one reference setup (above). On other GPUs, CPUs or library
   versions the numbers can differ, as ComfyUI's own would.
 - The node graph has no undo or interrupt button, and ComfyUI subgraphs open there as red nodes.
@@ -725,7 +726,6 @@ download instructions for Intel MKL, Intel IPP ICV and PyAV's FFmpeg.
 
 Next:
 
-- [ ] CFG above 1 with LTX-2.3 guides
 - [ ] Anima checked against ComfyUI, then its LoRAs on the text encoder and denoise below 1
 - [ ] more of ComfyUI's core nodes and of the common node packs, each checked against ComfyUI
 - [ ] where a pack makes ComfyUI faster (SageAttention and the like), the same natively, with

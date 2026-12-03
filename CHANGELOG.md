@@ -12,6 +12,8 @@ All notable changes to rustyui are listed here. The format follows
   rustyui-backend and shows the result in ComfyUI.
 - The README's install paths, including ComfyUI's official editor (`comfyui-frontend-package`)
   served by the backend with `--frontend`.
+- LTX-2.3: CFG above 1 together with image guides (`LTXVAddGuide` with `CFGGuider` or
+  `LTXVDualCFGGuider`), the negative and the prompt as one batch as ComfyUI's server runs them.
 
 ### Fixed
 
@@ -43,7 +45,6 @@ All notable changes to rustyui are listed here. The format follows
 
 ### In progress
 
-- LTX-2.3: CFG above 1 together with image guides.
 - Anima (DiT, Qwen3-0.6B text encoder, Wan 2.1 VAE): implemented, not yet checked against ComfyUI.
 
 ## [0.1.0]

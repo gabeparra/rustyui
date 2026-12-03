@@ -2133,11 +2133,13 @@ fn sdpa_call(dev: &CudaDevice, q: &Operand, k: &Operand, v: &Operand, o: &Operan
     Ok(())
 }
 
-/// _attention_with_guide_mask: q, k, v (1, T, heads * d) bf16; the queries before `guide_start`
+/// _attention_with_guide_mask: q, k, v (B, T, heads * d) bf16; the queries before `guide_start`
 /// attend with `noisy` (1, 1, 1, T) added to every row, the next `tracked` rows with
 /// `tracked_mask` (1, 1, tracked, T), each as its own cuDNN call over all the keys, the way
 /// torch hands them over: the (B, S, H, D) buffers seen as (B, H, S, D), the bias expanded to
-/// the query rows, the output a fresh (B, S, H, D) buffer per call.
+/// the query rows (and left one batch wide, as torch leaves a 4-D mask), the output a fresh
+/// (B, S, H, D) buffer per call, the two then laid one after the other. B is 2 when CFG runs
+/// the negative and the prompt as one call.
 pub fn guide_attention(
     q: &Tensor,
     k: &Tensor,
@@ -2149,7 +2151,7 @@ pub fn guide_attention(
 ) -> Result<Tensor> {
     let (b, t, inner) = q.dims3()?;
     let tracked = tracked_mask.dim(2)?;
-    if b != 1 || k.dims() != q.dims() || v.dims() != q.dims() || guide_start + tracked != t {
+    if b == 0 || k.dims() != q.dims() || v.dims() != q.dims() || guide_start + tracked != t {
         candle_core::bail!(
             "guide_attention: q {:?} k {:?} v {:?}, guides from {guide_start}, {tracked} tracked",
             q.dims(),
@@ -2164,7 +2166,8 @@ pub fn guide_attention(
     let dev = cuda_dev(q)?;
     let stream = dev.cuda_stream();
     let (qc, kc, vc, nc, tc) = (q.contiguous()?, k.contiguous()?, v.contiguous()?, noisy.contiguous()?, tracked_mask.contiguous()?);
-    let out = unsafe { dev.alloc::<half::bf16>(t * inner)? };
+    let out_noisy = unsafe { dev.alloc::<half::bf16>((b * guide_start * inner).max(1))? };
+    let out_tracked = unsafe { dev.alloc::<half::bf16>(b * tracked * inner)? };
     {
         let (qs, ql) = qc.storage_and_layout();
         let (ks, kl) = kc.storage_and_layout();
@@ -2183,10 +2186,11 @@ pub fn guide_attention(
         let (vp, _g3) = vv.device_ptr(&stream);
         let (np, _g4) = nv.device_ptr(&stream);
         let (tp, _g5) = tv.device_ptr(&stream);
-        let (op, _g6) = out.device_ptr(&stream);
-        let (h, d, t, inner) = (heads as i64, d as i64, t as i64, inner as i64);
-        // a slice of the (1, T, inner) buffer keeps its batch stride; heads are d apart, rows inner
-        let view = |ptr: u64, rows: i64, batch_stride: i64| Operand { ptr, dims: [1, h, rows, d], strides: [batch_stride, d, inner, 1] };
+        let (onp, _g6) = out_noisy.device_ptr(&stream);
+        let (otp, _g7) = out_tracked.device_ptr(&stream);
+        let (bb, h, d, t, inner) = (b as i64, heads as i64, d as i64, t as i64, inner as i64);
+        // a slice of the (B, T, inner) buffer keeps its batch stride; heads are d apart, rows inner
+        let view = |ptr: u64, rows: i64, batch_stride: i64| Operand { ptr, dims: [bb, h, rows, d], strides: [batch_stride, d, inner, 1] };
         let kk = view(kp, t, t * inner);
         let vv = view(vp, t, t * inner);
         // torch's own scale: 1 / sqrt(d) in double, then a float
@@ -2195,17 +2199,21 @@ pub fn guide_attention(
         let gs = guide_start as i64;
         if gs > 0 {
             let qn = view(qp, gs, t * inner);
-            let on = view(op, gs, gs * inner);
+            let on = view(onp, gs, gs * inner);
             let bias = Operand { ptr: np, dims: [1, 1, gs, t], strides: [t, t, 0, 1] };
             sdpa_call(&dev, &qn, &kk, &vv, &on, Some(&bias), scale)?;
         }
         let g = tracked as i64;
         let qt = view(qp + gs as u64 * row, g, t * inner);
-        let ot = view(op + gs as u64 * row, g, g * inner);
+        let ot = view(otp, g, g * inner);
         let bias = Operand { ptr: tp, dims: [1, 1, g, t], strides: [g * t, g * t, t, 1] };
         sdpa_call(&dev, &qt, &kk, &vv, &ot, Some(&bias), scale)?;
     }
-    Ok(new_tensor(out, &dev, &[b, t, inner]))
+    let tracked_rows = new_tensor(out_tracked, &dev, &[b, tracked, inner]);
+    if guide_start == 0 {
+        return Ok(tracked_rows);
+    }
+    Tensor::cat(&[new_tensor(out_noisy, &dev, &[b, guide_start, inner]), tracked_rows], 1)
 }
 
 // ── cuDNN convolutions as torch runs them (kernels/conv.cpp) ──────────────────

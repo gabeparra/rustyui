@@ -1112,17 +1112,19 @@ impl Dit {
         })
     }
 
-    /// Patchify (patch size 1) and project: video (1, C, F, H, W) -> (1, F*H*W, 4096), audio
-    /// (1, C, T, F) -> (1, T, 2048). einops leaves the video a permuted view, which F.linear
+    /// Patchify (patch size 1) and project: video (B, C, F, H, W) -> (B, F*H*W, 4096), audio
+    /// (B, C, T, F) -> (B, T, 2048). einops leaves the video a permuted view, which F.linear
     /// multiplies on plain cuBLAS and then adds the bias to; the audio rearrange copies, so its
     /// linear fuses the bias like the rest. With guides (`keyframes`), _process_input picks the
     /// tokens through its grid mask first, a copy, so the video's linear fuses its bias too.
     pub fn patchify(&self, v: &Tensor, a: &Tensor, keyframes: bool) -> Result<(Tensor, Tensor)> {
         let (b, c, f, h, w) = v.dims5()?;
-        anyhow::ensure!(b == 1 || !keyframes, "ltx: guides with a batch of {b} (CFG above 1 with LTXVAddGuide) are not implemented yet");
         let vx = match &self.patchify_proj {
+            // x[:, grid_mask, :] is a contiguous (b, tokens, c) copy, which F.linear flattens to
+            // all its rows for one fused product (CFG's negative and prompt in one call: b is 2)
             Linear::Bf16 { w: wt, b: bias } if keyframes => {
-                kernels::torch_linear(&v.reshape((c, f * h * w))?.t()?.contiguous()?, wt, bias)?
+                let x = v.reshape((b, c, f * h * w))?.transpose(1, 2)?.contiguous()?.reshape((b * f * h * w, c))?;
+                kernels::torch_linear(&x, wt, bias)?
             }
             Linear::Bf16 { w: wt, b: bias } if b == 1 => kernels::torch_linear_channels_first(&v.reshape((c, b * f * h * w))?, wt, bias)?,
             // a batch of permuted views: matmul's reshape copies them into (b * tokens, c), mm on

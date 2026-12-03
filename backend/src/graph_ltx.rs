@@ -752,7 +752,7 @@ impl Engine {
             // both passes take the prompt's guides and frame rate; LTXVAddGuide and
             // LTXVConditioning give the negative the same
             anyhow::ensure!(
-                g.negative.guides.len() == g.positive.guides.len(),
+                g.negative.guides == g.positive.guides,
                 "SamplerCustomAdvanced: the negative prompt has other guides than the positive"
             );
             anyhow::ensure!(

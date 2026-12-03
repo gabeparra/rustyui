@@ -237,12 +237,15 @@ pub struct CondProps {
     /// 'control_apply_to_uncond' (the old ControlNetApply): a negative without a control of its own
     /// takes this prompt's when sampling starts (apply_empty_x_to_equal_area)
     pub control_apply_to_uncond: bool,
+    /// 'start_percent' and 'end_percent' (ConditioningSetTimestepRange): the sampler runs this
+    /// prompt only at the sigmas between their percent_to_sigma
+    pub range: Option<(f64, f64)>,
 }
 
 impl CondProps {
     /// nothing set: the sampler's one-conditioning path runs it
     pub fn is_plain(&self) -> bool {
-        self.mask.is_none() && self.hooks.is_none() && !self.area_to_bounds && self.control.is_none()
+        self.mask.is_none() && self.hooks.is_none() && !self.area_to_bounds && self.control.is_none() && self.range.is_none()
     }
 }
 

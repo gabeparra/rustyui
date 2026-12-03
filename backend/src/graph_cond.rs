@@ -2,8 +2,8 @@
 //! ComfyUI's SolidMask, MaskComposite, FeatherMask, MaskToImage, ImageToMask and InvertMask
 //! (comfy_extras/nodes_mask.py), CreateHookLora, CreateHookLoraModelOnly, CombineHooks2,
 //! SetClipHooks, ConditioningSetProperties and ConditioningSetPropertiesAndCombine
-//! (comfy_extras/nodes_hooks.py with comfy/hooks.py), ConditioningCombine, ConditioningAverage and
-//! ConditioningSetMask (nodes.py), ControlNetLoader and ControlNetApplyAdvanced (nodes.py) and SetUnionControlNetType
+//! (comfy_extras/nodes_hooks.py with comfy/hooks.py), ConditioningCombine, ConditioningAverage,
+//! ConditioningSetTimestepRange and ConditioningSetMask (nodes.py), ControlNetLoader and ControlNetApplyAdvanced (nodes.py) and SetUnionControlNetType
 //! (comfy_extras/nodes_controlnet.py). The sampler's side of masks, hooks and controls is graph.rs's
 //! MultiCondDenoiser, the hooked weights model.rs's Patching, the ControlNet controlnet.rs.
 
@@ -25,6 +25,7 @@ pub const COND_NODES: &[&str] = &[
     "ConditioningSetPropertiesAndCombine",
     "ConditioningCombine",
     "ConditioningAverage",
+    "ConditioningSetTimestepRange",
     "ConditioningSetMask",
     "ControlNetLoader",
     "SetUnionControlNetType",
@@ -314,6 +315,21 @@ impl Engine {
                         Ok(Cond { cond: mix(&c.cond, &t0)?, pooled: mix(&c.pooled, &first.pooled)?, props: c.props.clone() })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                vec![Val::Cond(Rc::new(out))]
+            }
+            "ConditioningSetTimestepRange" => {
+                // nodes.py: conditioning_set_values with start_percent and end_percent, which the
+                // sampler turns into sigmas once the model is loaded
+                let conds = self.cond_in(inp, "conditioning", class)?;
+                let range = (self.float_arg(inp, "start")?, self.float_arg(inp, "end")?);
+                let out = conds
+                    .iter()
+                    .map(|c| {
+                        let mut c = c.clone();
+                        c.props.range = Some(range);
+                        c
+                    })
+                    .collect();
                 vec![Val::Cond(Rc::new(out))]
             }
             "ConditioningSetMask" => {

@@ -1831,6 +1831,8 @@ struct Entry {
     mult: Option<Tensor>,
     /// its ControlNetApplyAdvanced: prompts batch only with others holding the same one
     control: Option<Rc<ControlApply>>,
+    /// timestep_start and timestep_end (calculate_start_end_timesteps): the sigmas it runs between
+    range: Option<(f32, f32)>,
 }
 
 /// The weights a hook group's calls run with
@@ -1916,12 +1918,20 @@ impl<'a> MultiCondDenoiser<'a> {
                         Some(m.unsqueeze(1)?.repeat((b / mb, c, 1, 1))?.contiguous()?)
                     }
                 };
+                // calculate_start_end_timesteps: percent_to_sigma with the loaded model's table
+                let range = match cond.props.range {
+                    Some((start, end)) => {
+                        Some((crate::controlnet::percent_to_sigma(disc, start, dev)?, crate::controlnet::percent_to_sigma(disc, end, dev)?))
+                    }
+                    None => None,
+                };
                 out[g].1.push(Entry {
                     ctx: cond.cond.to_dtype(DType::F16)?,
                     y: adm_of(cond, size.0, size.1, dev)?,
                     side,
                     mult,
                     control: cond.props.control.clone(),
+                    range,
                 });
             }
         }
@@ -2020,7 +2030,10 @@ impl Denoise for MultiCondDenoiser<'_> {
                     &built
                 }
             };
-            let mut to_run: Vec<usize> = (0..entries.len()).collect();
+            // get_area_and_mult: a prompt sits out a step whose sigma is above its timestep_start
+            // or below its timestep_end
+            let mut to_run: Vec<usize> =
+                (0..entries.len()).filter(|&e| entries[e].range.is_none_or(|(hi, lo)| !(sigma > hi || sigma < lo))).collect();
             while !to_run.is_empty() {
                 // can_concat_cond: contexts whose lengths pad to their lcm within 4x
                 let l1 = entries[to_run[0]].ctx.dim(1)?;

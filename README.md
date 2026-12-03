@@ -228,6 +228,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 |---|---|
 | `SolidMask`, `MaskComposite`, `FeatherMask`, `GrowMask`, `InvertMask`, `MaskToImage`, `ImageToMask` | |
 | `ConditioningCombine`, `ConditioningSetMask` | a prompt over part of the picture |
+| `ConditioningSetTimestepRange` | a prompt for part of the steps; a side left with no prompt at a step predicts zeros there, as ComfyUI's does |
 | `CreateHookLora`, `CreateHookLoraModelOnly`, `CombineHooks2`, `SetClipHooks`, `ConditioningSetProperties`, `ConditioningSetPropertiesAndCombine` | a LoRA for some prompts only. Not yet: mask bounds, timestep ranges, `schedule_clip` |
 
 **ControlNet and preprocessors (SDXL)**

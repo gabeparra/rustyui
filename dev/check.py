@@ -229,6 +229,16 @@ async def turn(a, path, engine, cyc, measured=True):
                 if r["status"] != "success" and engine == "comfy":
                     print("  ComfyUI failed %s %s (%s), once more" % (name, label, (r.get("error") or r["status"])[:120]), flush=True)
                     r = dict(await run_graph(aiohttp, sess, base, g, label, cid, a.limit), retried=1)
+                # a PreviewImage's pictures live in the engine's temp folder, which ComfyUI empties
+                # when it stops: each is fetched through /view now and compared from that copy
+                for o in (r.get("outputs") or {}).values():
+                    for x in [x for v in o.values() if isinstance(v, list) for x in v if isinstance(x, dict) and x.get("type") == "temp"]:
+                        kept = "%s/previews/%s_%d_%s_%s" % (a.out, engine, cyc, label, x["filename"])
+                        os.makedirs(os.path.dirname(kept), exist_ok=True)
+                        async with sess.get(base + "/view", params={"filename": x["filename"], "subfolder": x.get("subfolder", ""), "type": "temp"}) as v:
+                            if v.status == 200:
+                                open(kept, "wb").write(await v.read())
+                                x["kept"] = kept
                 return r
 
             r = await run(copy.deepcopy(g0), "cold")
@@ -290,8 +300,11 @@ def report(out):
     rows = [json.loads(l) for l in open(out + "/results.jsonl")]
 
     def files(r):
-        d = "rusty_out" if r["engine"] == "rusty" else "comfy_out"
-        return ["%s/%s/%s/%s" % (out, d, x.get("subfolder", ""), x["filename"]) for o in (r.get("outputs") or {}).values()
+        d = out + ("/rusty_out" if r["engine"] == "rusty" else "/comfy_out")
+        # each node's files in the node ids' order, so the two engines' lists pair up; a preview is
+        # the copy `turn` kept of it
+        return [x.get("kept") or "%s/%s/%s" % (d, x.get("subfolder", ""), x["filename"])
+                for _, o in sorted((r.get("outputs") or {}).items())
                 for v in o.values() if isinstance(v, list) for x in v if isinstance(x, dict) and "filename" in x]
 
     def by_key(engine):

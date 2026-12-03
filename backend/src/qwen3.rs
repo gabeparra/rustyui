@@ -7,7 +7,7 @@
 //! repeated from 8 to 16 (no fused backend takes grouped heads with a mask). The mask is the causal
 //! one, finfo(f32).min / 4 above the diagonal, plus that on keys process_tokens masks. The output
 //! is the last layer's, through the final norm ("last"), (T, 1024) f32.
-//! Unchecked against ComfyUI so far (a refs/qwen3_ref.py capture is the next step).
+//! Checked against ComfyUI's states for prompts of 12 and 26 tokens (debug-anima, 2026-12-03).
 
 use crate::kernels;
 use anyhow::{Context, Result};
@@ -84,6 +84,30 @@ fn heads_first(x: &Tensor, heads: usize) -> Result<Tensor> {
     Ok(x.reshape((t, heads, HEAD_DIM))?.permute((1, 0, 2))?.contiguous()?.unsqueeze(0)?)
 }
 
+/// torch's _scaled_dot_product_attention_math on q, k, v (1, 16, T, 128) f32 (the keys and values
+/// already repeated, as its grouped-heads branch repeats them) with the additive mask (1, 1, T, T):
+/// q and k each times sqrt(1 / sqrt(128)), q k^T as one bmm (cublasSgemmStridedBatched with the
+/// result transposed, the scaled keys as A under 't'), the mask added, softmax, and the product
+/// with v as a second bmm. (T, 16 * 128), heads side by side as attention_pytorch lays them out.
+fn math_attention(q: &Tensor, k: &Tensor, v: &Tensor, mask: &Tensor) -> Result<Tensor> {
+    let (_, heads, t, d) = q.dims4()?;
+    let side_by_side =
+        |x: &Tensor| -> Result<Tensor> { Ok(x.reshape((heads, t, d))?.permute((1, 0, 2))?.contiguous()?.reshape((t, heads * d))?) };
+    if t == 1 {
+        // one key: its softmax is 1, and 1.0 * v summed alone is v
+        return side_by_side(v);
+    }
+    let scale = Tensor::new((1.0f64 / (d as f64).sqrt()).sqrt() as f32, q.device())?;
+    let qs = q.broadcast_mul(&scale)?.contiguous()?.flatten_all()?;
+    let ks = k.broadcast_mul(&scale)?.contiguous()?.flatten_all()?;
+    let attn = kernels::torch_bgemm_f32(true, false, t, t, d, &ks, d, t * d, &qs, d, t * d, t, t * t, heads, heads * t * t)?;
+    let attn = attn.reshape((1, heads, t, t))?.broadcast_add(mask)?.contiguous()?;
+    let attn = kernels::torch_softmax_lastdim_f32(&attn.reshape((heads * t, t))?)?.flatten_all()?;
+    let vf = v.contiguous()?.flatten_all()?;
+    let out = kernels::torch_bgemm_f32(false, false, d, t, t, &vf, d, t * d, &attn, t, t * t, d, t * d, heads, heads * t * d)?;
+    side_by_side(&out)
+}
+
 impl Qwen3 {
     pub fn open(path: &Path) -> Result<Self> {
         let st = unsafe { MmapedSafetensors::new(path) }.with_context(|| format!("open {}", path.display()))?;
@@ -124,6 +148,13 @@ impl Qwen3 {
         let v = heads_first(&self.apply(&format!("{p}.v_proj"), h, dev)?, KV_HEADS)?;
         let q = kernels::gemma_rope_f32(&self.rms(&q, &format!("{p}.q_norm.weight"), dev)?, cos, sin)?;
         let k = kernels::gemma_rope_f32(&self.rms(&k, &format!("{p}.k_norm.weight"), dev)?, cos, sin)?;
+        // comfy.ops.scaled_dot_product_attention hands a small input (fewer than 1024 * 128
+        // values of q: a prompt under 64 tokens) straight to torch, which runs grouped heads
+        // with a mask on its math path; a longer one gets its keys and values repeated first and
+        // then takes the memory-efficient kernel
+        if q.elem_count() < 1024 * 128 {
+            return math_attention(&q, &repeat_kv(&k)?, &repeat_kv(&v)?, mask);
+        }
         let a = kernels::torch_mem_eff_attention_f32(&q, &repeat_kv(&k)?, &repeat_kv(&v)?, Some(mask))?;
         Ok(a.squeeze(0)?)
     }
@@ -142,10 +173,15 @@ impl Qwen3 {
 
     /// The prompt's tokens to the last layer's output through the final norm, (T, 1024) f32
     pub fn encode(&self, ids: &[u32], dev: &Device) -> Result<Tensor> {
-        let t = ids.len();
-        let mask = attention_mask(&token_mask(ids), dev)?;
+        self.encode_embeds(self.embed(ids, dev)?, &token_mask(ids), dev)
+    }
+
+    /// `encode` from the tokens' embeddings (T, 1024) f32 and which of them the mask keeps
+    pub fn encode_embeds(&self, embeds: Tensor, keep: &[bool], dev: &Device) -> Result<Tensor> {
+        let t = keep.len();
+        let mask = attention_mask(keep, dev)?;
         let rope = kernels::gemma_rope_tables(t, HEAD_DIM, THETA, 1.0, dev)?;
-        let mut x = self.embed(ids, dev)?;
+        let mut x = embeds;
         for l in 0..LAYERS {
             x = self.layer(l, &x, &mask, &rope, dev)?;
         }

@@ -113,6 +113,7 @@ ComfyUI-RMBG, ComfyUI-Impact-Pack). Those scripts load the pack's own code from 
 | Script | Writes | Checked by |
 |---|---|---|
 | `anima_tokens_ref.py OUT.json [GRAPH...]` | Anima's prompt tokens (Qwen3's ids, T5's ids and weights) for a set of awkward prompts and each CLIPTextEncode text of the graphs, CPU only. `anima_tokens_ref.py assets backend/assets/anima` writes the tokenizer data rustyui ships | `debug-anima-tokens OUT.json` |
+| `graph_nodes_ref.py GRAPH OUT` with `CAPTURE_ANIMA=1` | an Anima graph piece by piece: each Qwen3 run's embeddings and states, each prompt's adapter inputs and context, the first DiT call's inputs, RoPE table, timestep embedding, blocks 0, 1, 14 and 27 and output, every sampler call's x and CFG-combined denoised latent, and the nodes' outputs | `debug-anima OUT QWEN3 DIT VAE [CFG]` |
 | `wan_vae_ref.py OUT [H W [SEED]]` | the Wan 2.1 VAE decoding a seeded one-frame latent through VAELoader and VAEDecode, stage by stage | `debug-wan-vae VAE OUT` |
 
 ## Whole graphs

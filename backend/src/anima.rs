@@ -8,7 +8,7 @@
 //!
 //! Every op is the torch op ComfyUI runs, on the kernels LTX-2.3's port already matches to the bit
 //! (ltx_layer_norm, ltx_modulate, ltx_addcmul, ltx_rms_norm, torch_gelu_erf_bf16, torch's linears,
-//! flash attention). Unchecked against ComfyUI so far.
+//! flash attention). `debug` checks each stage against ComfyUI's capture.
 
 use crate::kernels as k;
 use anyhow::{bail, Context, Result};
@@ -434,6 +434,23 @@ impl AnimaDit {
     /// MiniTrainDIT._forward: x (B, 16, 1, h, w) bf16, the timesteps (B,) f32, the contexts
     /// (B, 512, 1024) bf16 -> (B, 16, 1, h, w) bf16
     pub fn forward(&self, x: &Tensor, timesteps: &Tensor, ctx: &Tensor) -> Result<Tensor> {
+        self.forward_traced(x, timesteps, ctx, None)
+    }
+
+    /// `forward`, keeping what debug-anima compares with ComfyUI's capture: the embedded patches,
+    /// the RoPE table, the normed timestep embedding, every block's output and the final linear's
+    pub fn forward_traced(
+        &self,
+        x: &Tensor,
+        timesteps: &Tensor,
+        ctx: &Tensor,
+        mut trace: Option<&mut std::collections::HashMap<String, Tensor>>,
+    ) -> Result<Tensor> {
+        let mut keep = |name: String, t: &Tensor| {
+            if let Some(m) = trace.as_deref_mut() {
+                m.insert(name, t.clone());
+            }
+        };
         let (b, c, t, h, w) = x.dims5()?;
         if t != 1 || c != 16 {
             bail!("Anima runs one picture of 16 channels, not {c} x {t} frames");
@@ -453,23 +470,117 @@ impl AnimaDit {
         let xp = Tensor::cat(&[xp, Tensor::zeros((b, 1, hp, wp), DType::BF16, dev)?], 1)?;
         let patches = xp.reshape((b, 17, h2, 2, w2, 2))?.permute((0, 2, 4, 1, 3, 5))?.contiguous()?.reshape((b, h2 * w2, 68))?;
         let mut xs = self.x_embed.f(&patches)?;
+        keep("x_embedded".into(), &xs);
         let (ranges, thetas) = rope_axes();
         let rope = k::cosmos_rope_table([&ranges[0], &ranges[1], &ranges[2]], thetas, (1, h2, w2), dev)?.unsqueeze(0)?.unsqueeze(2)?;
+        keep("rope".into(), &rope);
         // Timesteps then TimestepEmbedding with adaLN-LoRA: the sinusoid is the embedding (through
         // t_embedding_norm), linear_2's output the LoRA part
         let sinus = k::ltx_timestep_sinusoid(&timesteps.to_dtype(DType::F32)?, &self.expo)?.reshape((b, 1, self.channels))?;
         let lora = self.t_l2.f(&k::ltx_silu(&self.t_l1.f(&sinus)?)?)?;
         let emb = rms(&sinus, &self.t_norm)?;
-        for blk in &self.blocks {
+        keep("t_emb_norm".into(), &emb);
+        for (i, blk) in self.blocks.iter().enumerate() {
             xs = blk.forward(&xs, &emb, &lora, ctx, &rope)?;
+            keep(format!("block{i}"), &xs);
         }
         let m = self.final_mod.forward(&emb, &lora, 2)?;
         let n = k::ltx_modulate(&k::ltx_layer_norm(&xs, EPS)?, &m[1], &m[0])?;
         let out = self.final_linear.f(&n)?;
+        keep("final".into(), &out);
         // "B T H W (p1 p2 t C) -> B C (T t) (H p1) (W p2)", cropped to the input's size
         let out = out.reshape((b, h2, w2, 2, 2, 16))?.permute((0, 5, 1, 3, 2, 4))?.contiguous()?.reshape((b, 16, hp, wp))?;
         Ok(out.narrow(2, 0, h)?.narrow(3, 0, w)?.contiguous()?.unsqueeze(2)?)
     }
+}
+
+/// debug-anima REF QWEN3 DIT VAE [CFG]: every stage of an Anima graph on ComfyUI's own input for
+/// it, from refs/graph_nodes_ref.py's capture with CAPTURE_ANIMA=1, so a stage that differs shows
+/// alone: each Qwen3 run from its embeddings, each prompt's adapter context, the first DiT call
+/// (the negative and the prompt as one batch) block by block, the CFG-combined denoised latent of
+/// the captured steps, and the Wan VAE's picture from ComfyUI's latent.
+pub fn debug(reference: &Path, qwen: &Path, dit: &Path, vae: &Path, cfg: f32) -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let r = unsafe { MmapedSafetensors::new(reference)? };
+    let get = |n: &str| -> Result<Tensor> { r.load(n, &dev).with_context(|| format!("the capture has no {n}")) };
+    let report = |name: &str, ours: &Tensor, theirs: &Tensor| -> Result<()> {
+        let (ours, theirs) = (ours.to_dtype(DType::F32)?, theirs.to_dtype(DType::F32)?);
+        if ours.elem_count() != theirs.elem_count() {
+            println!("{name:34} shape {:?} against {:?}", ours.dims(), theirs.dims());
+            return Ok(());
+        }
+        let d = (ours.reshape(theirs.dims())? - &theirs)?.abs()?.flatten_all()?;
+        let differ = d.gt(0f32)?.to_dtype(DType::F32)?.sum_all()?.to_scalar::<f32>()?;
+        let max = d.max(0)?.to_scalar::<f32>()?;
+        let mark = if differ == 0.0 { "exact" } else { "" };
+        println!("{name:34} {differ:>9} of {:>9} differ, max |d| {max:.3e} {mark}", theirs.elem_count());
+        Ok(())
+    };
+    // the text encoder, from the embeddings ComfyUI gave it
+    let q = crate::qwen3::Qwen3::open(qwen)?;
+    let mut i = 0;
+    while let Ok(embeds) = get(&format!("te.{i}.embeds")) {
+        let keep: Vec<bool> =
+            r.load(&format!("te.{i}.attention_mask"), &Device::Cpu)?.flatten_all()?.to_vec1::<i64>()?.iter().map(|&m| m != 0).collect();
+        let ours = q.encode_embeds(embeds.squeeze(0)?, &keep, &dev)?;
+        report(&format!("qwen3 run {i} ({} tokens)", keep.len()), &ours, &get(&format!("te.{i}.out"))?)?;
+        i += 1;
+    }
+    drop(q);
+    // the adapter: each prompt's context
+    let model = AnimaDit::load(dit, &dev, None)?;
+    let mut contexts = vec![];
+    let mut i = 0;
+    while let Ok(qwen) = get(&format!("adapter.{i}.qwen")) {
+        let ids = r.load(&format!("adapter.{i}.ids"), &Device::Cpu)?.flatten_all()?.to_dtype(DType::I64)?.to_vec1::<i64>()?;
+        let weights = r.load(&format!("adapter.{i}.weights"), &Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        let t5: Vec<(u32, f64)> = ids.iter().zip(&weights).map(|(&id, &w)| (id as u32, w as f64)).collect();
+        let ours = model.context(&qwen, &t5)?;
+        report(&format!("adapter {i} ({} T5 tokens)", t5.len()), &ours, &get(&format!("adapter.{i}.context"))?)?;
+        contexts.push(get(&format!("adapter.{i}.context"))?.to_dtype(DType::BF16)?);
+        i += 1;
+    }
+    // the first DiT call, on ComfyUI's batch
+    let mut trace = std::collections::HashMap::new();
+    let out = model.forward_traced(
+        &get("dit.x")?.to_dtype(DType::BF16)?,
+        &get("dit.timesteps")?,
+        &get("dit.context")?.to_dtype(DType::BF16)?,
+        Some(&mut trace),
+    )?;
+    for name in ["x_embedded", "rope", "t_emb_norm", "block0", "block1", "block14", "block27", "final"] {
+        if let (Some(ours), Ok(theirs)) = (trace.get(name), get(&format!("dit.{name}"))) {
+            report(&format!("dit {name}"), ours, &theirs)?;
+        }
+    }
+    report("dit out", &out, &get("dit.out")?)?;
+    drop(trace);
+    // the steps ComfyUI's sampler called the model for: its x through our CFG
+    if contexts.len() == 2 {
+        let mut i = 0;
+        while let (Ok(x), Ok(sigma)) = (get(&format!("step{i}.x")), get(&format!("step{i}.sigma"))) {
+            let sigma = sigma.flatten_all()?.to_vec1::<f32>()?[0];
+            let xb = Tensor::cat(&[&x, &x], 0)?.to_dtype(DType::BF16)?;
+            // the negative's context first: ComfyUI ran the positive's adapter first (0) and batches the negative first
+            let ctx = Tensor::cat(&[&contexts[1], &contexts[0]], 0)?;
+            let out = model.forward(&xb, &Tensor::new(vec![sigma; 2], &dev)?, &ctx)?.to_dtype(DType::F32)?;
+            let sig = Tensor::new(sigma, &dev)?;
+            let den = |o: &Tensor| -> Result<Tensor> { Ok((&x - o.broadcast_mul(&sig)?)?) };
+            let (uncond, cond) = (den(&out.narrow(0, 0, 1)?)?, den(&out.narrow(0, 1, 1)?)?);
+            let ours = (&uncond + (&cond - &uncond)?.broadcast_mul(&Tensor::new(cfg, &dev)?)?)?;
+            if i < 3 || get(&format!("step{}.x", i + 1)).is_err() {
+                report(&format!("step {i} denoised (sigma {sigma:.4})"), &ours, &get(&format!("step{i}.denoised"))?)?;
+            }
+            i += 1;
+        }
+    }
+    drop(model);
+    // the VAE, from ComfyUI's sampled latent
+    if let (Ok(z), Ok(picture)) = (get("ks.0.0.samples"), get("dec.0.0")) {
+        let ours = crate::wan_vae::WanDecoder::load(vae, &dev)?.decode(&z)?;
+        report("wan vae decode", &ours.permute((0, 2, 3, 1))?.contiguous()?, &picture)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

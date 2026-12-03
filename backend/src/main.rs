@@ -461,6 +461,13 @@ fn main() -> Result<()> {
             let (vae, reference) = (args.get(2).context(usage)?, args.get(3).context(usage)?);
             wan_vae::debug_decode(std::path::Path::new(vae), std::path::Path::new(reference), &candle_core::Device::new_cuda(0)?)
         }
+        Some("debug-anima") => {
+            // every stage of an Anima graph against refs/graph_nodes_ref.py's CAPTURE_ANIMA=1 capture
+            let usage = "debug-anima REF.safetensors QWEN3.safetensors DIT.safetensors VAE.safetensors [CFG]";
+            let path = |i: usize| -> Result<PathBuf> { Ok(PathBuf::from(args.get(i).context(usage)?)) };
+            let cfg = args.get(6).map(|c| c.parse::<f32>()).transpose().context(usage)?.unwrap_or(4.0);
+            anima::debug(&path(2)?, &path(3)?, &path(4)?, &path(5)?, cfg)
+        }
         Some("debug-anima-tokens") => {
             let reference = args.get(2).context("debug-anima-tokens REF.json (refs/anima_tokens_ref.py)")?;
             anima_tokens::debug_tokens(std::path::Path::new(reference), &prompt::Embeddings::new(vec![models_dir().join("embeddings")]))

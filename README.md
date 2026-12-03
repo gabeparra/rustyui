@@ -659,7 +659,19 @@ sample:
 | warm, new prompt | 14.0 s | 13.0 s | 11.7 s | 10.6 s |
 | the 8 sampling steps | 8.98 s | 9.46 s | 6.91 s | 7.14 s |
 
-The sampling steps are the one row where rustyui is behind, by 3 to 5 percent. ComfyUI 0.39 replays
+With a LoRA on the bf16 DiT (strength 0.8, 1.3 GB), on the same example and setup, every video
+again identical:
+
+| LTX-2.3 image to video, with a LoRA | ComfyUI | rustyui |
+|---|---|---|
+| from process start | 40.9 s | 33.9 s |
+| warm, new seed | 16.7 s | 11.9 s |
+| warm, new prompt | 17.8 s | 13.6 s |
+| the 8 sampling steps | 9.80 s | 9.47 s |
+
+rustyui folds the LoRA into each layer once and keeps the folded layers in page-locked RAM, so a
+streamed block uploads as fast with a LoRA as without. Without LoRAs, the sampling steps are the one
+row where rustyui is behind, by 3 to 5 percent. ComfyUI 0.39 replays
 each DiT block as a captured CUDA graph (its "model compiler"); rustyui launches every kernel each
 step. The video decode and a new prompt let only as many of the DiT's blocks leave the card as they
 need, and the next sampling brings those back.

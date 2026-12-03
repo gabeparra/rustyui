@@ -210,12 +210,13 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `CheckpointLoaderSimple` | SDXL checkpoints |
 | `LoraLoader`, `LoraLoaderModelOnly` | any number, each at its own strength |
 | `CLIPSetLastLayer`, `CLIPTextEncode`, `ConditioningConcat` | `(word:1.2)` weights, `embedding:name`, ComfyUI's 77-token chunks |
+| `CLIPTextEncodeSDXL` | a prompt for CLIP-G and one for CLIP-L (the shorter padded with the empty prompt's chunks), and the size, crop and target size SDXL is conditioned on |
 | `EmptyLatentImage`, `VAEEncode`, `VAEDecode` | |
 | `KSampler`, `KSamplerAdvanced` | samplers `euler`, `euler_ancestral`, `euler_ancestral_cfg_pp`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_2m_sde_gpu`, `er_sde`; schedulers `simple`, `normal`, `karras`, `sgm_uniform`, `beta`; denoise below 1; the advanced node's start and end steps, noise off and leftover noise, for passes that hand a latent on |
 | `LatentUpscale`, `LatentUpscaleBy` | `nearest-exact`, `bilinear` |
 | `LoadImage`, `LoadImageMask`, `SetLatentNoiseMask` | img2img and inpainting |
 | `UpscaleModelLoader`, `ImageUpscaleWithModel` | tiled 512 px with 32 px of overlap, as `comfy.utils.tiled_scale` |
-| `ImageScale`, `ImageScaleBy` | `lanczos`, `bilinear` |
+| `ImageScale`, `ImageScaleBy`, `ImageScaleToTotalPixels` | `lanczos`, `bilinear` |
 | `SaveImage`, `PreviewImage` | ComfyUI's file naming and PNG text chunks; a preview goes to `temp/` beside the models folder, as ComfyUI keeps it |
 
 **Masks, regions and hooks (SDXL)**

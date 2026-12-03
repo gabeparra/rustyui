@@ -747,6 +747,21 @@ impl Engine {
                     _ => bail!("CLIPTextEncode: not a clip"),
                 }
             }
+            "CLIPTextEncodeSDXL" => {
+                // comfy_extras/nodes_clip_sdxl.py: the two prompts, and the sizes SDXL's ADM embeds
+                // in place of the latent's (target_* default to width and height there too)
+                let text_g = self.text_arg(inp, "text_g")?;
+                let text_l = self.text_arg(inp, "text_l")?;
+                let mut size = [0f32; 6];
+                for (i, name) in ["height", "width", "crop_h", "crop_w", "target_height", "target_width"].iter().enumerate() {
+                    size[i] = self.int_arg(inp, name)? as f32;
+                }
+                let Val::Clip(c, layer) = self.input(inp, "clip")? else { bail!("CLIPTextEncodeSDXL: clip is not an SDXL CLIP") };
+                let mut cond = self.encode_prompt(&c, layer, &text_g, Some(&text_l))?;
+                cond.props.hooks = c.cond_hooks.clone();
+                cond.props.adm_sizes = Some(size);
+                vec![Val::Cond(Rc::new(vec![cond]))]
+            }
             "ConditioningConcat" => {
                 let Val::Cond(to) = self.input(inp, "conditioning_to")? else { bail!("ConditioningConcat: not conditioning") };
                 let Val::Cond(from) = self.input(inp, "conditioning_from")? else { bail!("ConditioningConcat: not conditioning") };
@@ -838,33 +853,27 @@ impl Engine {
                 self.timings.push((format!("upscale x{}", model.scale), t.elapsed().as_secs_f64()));
                 vec![Val::Image(out)]
             }
+            "ImageScaleToTotalPixels" => {
+                // comfy_extras/nodes_post_processing.py: the size of `megapixels` * 1024 * 1024
+                // pixels at the picture's aspect, each side rounded (half to even) to a multiple of
+                // resolution_steps, then common_upscale without a crop
+                let method = self.text_arg(inp, "upscale_method")?;
+                let mp = self.float_arg(inp, "megapixels")?;
+                let steps = if inp.contains_key("resolution_steps") { self.int_arg(inp, "resolution_steps")?.max(1) } else { 1 };
+                let Val::Image(img) = self.input(inp, "image")? else { bail!("ImageScaleToTotalPixels: not an image") };
+                let (_, _, ih, iw) = img.dims4()?;
+                let scale_by = (mp * 1024.0 * 1024.0 / (iw * ih) as f64).sqrt();
+                let side = |n: usize| -> usize { (ltx_nodes::round_half_even(n as f64 * scale_by / steps as f64) * steps as f64) as usize };
+                vec![Val::Image(self.resize_image(&img, &method, side(iw), side(ih), "ImageScaleToTotalPixels")?)]
+            }
             "ImageScale" => {
                 let method = self.text_arg(inp, "upscale_method")?;
                 let w = self.int_arg(inp, "width")?;
                 let h = self.int_arg(inp, "height")?;
                 let crop = self.text_arg(inp, "crop")?;
                 let Val::Image(img) = self.input(inp, "image")? else { bail!("ImageScale: not an image") };
-                if !matches!(method.as_str(), "lanczos" | "bilinear") || crop != "disabled" || w == 0 || h == 0 {
-                    bail!("ImageScale: only lanczos or bilinear to an explicit size, crop disabled, is implemented (got {method}, {w}x{h}, crop {crop})");
-                }
-                let t = Instant::now();
-                let (b, _, ih, iw) = img.dims4()?;
-                let data = img.permute((0, 2, 3, 1))?.flatten_all()?.to_vec1::<f32>()?;
-                let mut out = Vec::with_capacity(b * h * w * 3);
-                for i in 0..b {
-                    let one = &data[i * ih * iw * 3..(i + 1) * ih * iw * 3];
-                    if method == "bilinear" {
-                        out.extend(crate::resample::resize_bilinear(one, iw, ih, w, h));
-                    } else {
-                        // np.clip(255. * image, 0, 255).astype(np.uint8), then PIL's resize
-                        let px: Vec<u8> = one.iter().map(|&x| (255.0f32 * x).clamp(0.0, 255.0) as u8).collect();
-                        let r = crate::resample::resize_lanczos(&px, iw, ih, w, h);
-                        out.extend(r.into_iter().map(|v| v as f32 / 255.0));
-                    }
-                }
-                let t2 = Tensor::from_vec(out, (b, h, w, 3), &self.dev)?.permute((0, 3, 1, 2))?.contiguous()?;
-                self.timings.push((format!("{method} resize"), t.elapsed().as_secs_f64()));
-                vec![Val::Image(t2)]
+                anyhow::ensure!(crop == "disabled", "ImageScale: crop {crop} is not implemented yet (disabled is)");
+                vec![Val::Image(self.resize_image(&img, &method, w, h, "ImageScale")?)]
             }
             "VAEEncode" => {
                 let Val::Image(img) = self.input(inp, "pixels")? else { bail!("VAEEncode: not an image") };
@@ -903,7 +912,39 @@ impl Engine {
         })
     }
 
+    /// common_upscale of an IMAGE (b, 3, h, w) to `w` x `h` without a crop, by "lanczos" (PIL's, on
+    /// the picture as bytes, as ComfyUI's lanczos hands it over) or "bilinear" (F.interpolate)
+    fn resize_image(&mut self, img: &Tensor, method: &str, w: usize, h: usize, node: &str) -> Result<Tensor> {
+        if !matches!(method, "lanczos" | "bilinear") || w == 0 || h == 0 {
+            bail!("{node}: only lanczos or bilinear to a size of at least 1x1 is implemented (got {method}, {w}x{h})");
+        }
+        let t = Instant::now();
+        let (b, _, ih, iw) = img.dims4()?;
+        let data = img.permute((0, 2, 3, 1))?.flatten_all()?.to_vec1::<f32>()?;
+        let mut out = Vec::with_capacity(b * h * w * 3);
+        for i in 0..b {
+            let one = &data[i * ih * iw * 3..(i + 1) * ih * iw * 3];
+            if method == "bilinear" {
+                out.extend(crate::resample::resize_bilinear(one, iw, ih, w, h));
+            } else {
+                // np.clip(255. * image, 0, 255).astype(np.uint8), then PIL's resize
+                let px: Vec<u8> = one.iter().map(|&x| (255.0f32 * x).clamp(0.0, 255.0) as u8).collect();
+                let r = crate::resample::resize_lanczos(&px, iw, ih, w, h);
+                out.extend(r.into_iter().map(|v| v as f32 / 255.0));
+            }
+        }
+        let t2 = Tensor::from_vec(out, (b, h, w, 3), &self.dev)?.permute((0, 3, 1, 2))?.contiguous()?;
+        self.timings.push((format!("{method} resize"), t.elapsed().as_secs_f64()));
+        Ok(t2)
+    }
+
     fn encode(&mut self, c: &Stack, layer: i64, text: &str) -> Result<Cond> {
+        self.encode_prompt(c, layer, text, None)
+    }
+
+    /// CLIPTextEncode's encode (`text_l` None), or CLIPTextEncodeSDXL's with `text` for CLIP-G
+    /// and `text_l` for CLIP-L
+    fn encode_prompt(&mut self, c: &Stack, layer: i64, text: &str, text_l: Option<&str>) -> Result<Cond> {
         // SetClipHooks clones the CLIP with disable_dynamic, whose patcher loads a fresh copy of the
         // text encoders and patches the hooks into it, but CLIP.clone keeps the shared
         // cond_stage_model, and that is what encodes. A hooked CLIP's prompt runs the checkpoint's
@@ -969,7 +1010,10 @@ impl Engine {
         }
         let t = Instant::now();
         let clip = &mut self.clip.as_mut().unwrap().1;
-        let cond = clip.encode(text, layer, &mut self.embs, &self.dev)?;
+        let cond = match text_l {
+            None => clip.encode(text, layer, &mut self.embs, &self.dev)?,
+            Some(l) => clip.encode_pair(text, l, layer, &mut self.embs, &self.dev)?,
+        };
         self.clip_settled.insert(key);
         self.timings.push(("encode prompt".into(), t.elapsed().as_secs_f64()));
         Ok(cond)
@@ -1612,8 +1656,19 @@ pub(crate) fn adm_for_debug(pooled: &Tensor, width: usize, height: usize, dev: &
     adm(pooled, width, height, dev)
 }
 
+/// SDXL.encode_adm for a conditioning: its own sizes (CLIPTextEncodeSDXL's) or the latent's
+fn adm_of(cond: &Cond, width: usize, height: usize, dev: &Device) -> Result<Tensor> {
+    match cond.props.adm_sizes {
+        Some(s) => adm_sizes(&cond.pooled, s, dev),
+        None => adm(&cond.pooled, width, height, dev),
+    }
+}
+
 fn adm(pooled: &Tensor, width: usize, height: usize, dev: &Device) -> Result<Tensor> {
-    let sizes = [height as f32, width as f32, 0.0, 0.0, height as f32, width as f32];
+    adm_sizes(pooled, [height as f32, width as f32, 0.0, 0.0, height as f32, width as f32], dev)
+}
+
+fn adm_sizes(pooled: &Tensor, sizes: [f32; 6], dev: &Device) -> Result<Tensor> {
     let mut flat = vec![];
     for s in sizes {
         flat.extend(timestep_embedding(&[s], 256));
@@ -1652,7 +1707,7 @@ impl<'a> CfgDenoiser<'a> {
             unet,
             disc,
             ctx: vec![fit(&pos.cond, lc)?.to_dtype(DType::F16)?, fit(&neg.cond, lu)?.to_dtype(DType::F16)?],
-            y: vec![adm(&pos.pooled, size.0, size.1, dev)?, adm(&neg.pooled, size.0, size.1, dev)?],
+            y: vec![adm_of(pos, size.0, size.1, dev)?, adm_of(neg, size.0, size.1, dev)?],
             batched,
             skip_uncond,
             cfg,
@@ -1842,7 +1897,7 @@ impl<'a> MultiCondDenoiser<'a> {
                 };
                 out[g].1.push(Entry {
                     ctx: cond.cond.to_dtype(DType::F16)?,
-                    y: adm(&cond.pooled, size.0, size.1, dev)?,
+                    y: adm_of(cond, size.0, size.1, dev)?,
                     side,
                     mult,
                     control: cond.props.control.clone(),
@@ -2039,6 +2094,7 @@ pub const NODES: &[&str] = &[
     "LoraLoaderModelOnly",
     "CLIPSetLastLayer",
     "CLIPTextEncode",
+    "CLIPTextEncodeSDXL",
     "ConditioningConcat",
     "EmptyLatentImage",
     "KSampler",
@@ -2048,6 +2104,7 @@ pub const NODES: &[&str] = &[
     "UpscaleModelLoader",
     "ImageUpscaleWithModel",
     "ImageScale",
+    "ImageScaleToTotalPixels",
     "SaveImage",
 ];
 

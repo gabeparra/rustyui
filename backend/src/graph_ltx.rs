@@ -211,7 +211,7 @@ fn safetensors_metadata(path: &Path) -> Result<serde_json::Map<String, Value>> {
 }
 
 /// Python's round() of a float to an integer: halves to even
-fn round_half_even(x: f64) -> f64 {
+pub(super) fn round_half_even(x: f64) -> f64 {
     let r = x.round();
     if (x - x.trunc()).abs() == 0.5 {
         2.0 * (x / 2.0).round()

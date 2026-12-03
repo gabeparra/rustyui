@@ -231,6 +231,9 @@ pub struct CondProps {
     pub hooks: Option<std::rc::Rc<crate::model::HookGroup>>,
     /// 'control': a ControlNetApplyAdvanced (and through it the ones applied before it)
     pub control: Option<std::rc::Rc<crate::controlnet::ControlApply>>,
+    /// CLIPTextEncodeSDXL's 'height', 'width', 'crop_h', 'crop_w', 'target_height' and
+    /// 'target_width', in the order SDXL.encode_adm embeds them; none: the latent's size and no crop
+    pub adm_sizes: Option<[f32; 6]>,
 }
 
 impl CondProps {
@@ -301,6 +304,27 @@ impl SdxlClip {
     /// encoders then settle to the f16-rounded weights every later one uses, as in ComfyUI.
     pub fn encode(&mut self, text: &str, layer_idx: i64, embs: &mut Embeddings, dev: &Device) -> Result<Cond> {
         let (lc, gc) = self.tokenize(text, embs);
+        self.encode_chunks(lc, gc, layer_idx, dev)
+    }
+
+    /// CLIPTextEncodeSDXL: CLIP-G's chunks from `text_g`, CLIP-L's from `text_l`, the side with
+    /// fewer chunks padded with the empty prompt's until both have as many
+    pub fn encode_pair(&mut self, text_g: &str, text_l: &str, layer_idx: i64, embs: &mut Embeddings, dev: &Device) -> Result<Cond> {
+        let (_, mut gc) = self.tokenize(text_g, embs);
+        let (mut lc, _) = self.tokenize(text_l, embs);
+        if lc.len() != gc.len() {
+            let (el, eg) = self.tokenize("", embs);
+            while lc.len() < gc.len() {
+                lc.extend(el.iter().cloned());
+            }
+            while lc.len() > gc.len() {
+                gc.extend(eg.iter().cloned());
+            }
+        }
+        self.encode_chunks(lc, gc, layer_idx, dev)
+    }
+
+    fn encode_chunks(&mut self, lc: Vec<Chunk>, gc: Vec<Chunk>, layer_idx: i64, dev: &Device) -> Result<Cond> {
         let (g_out, g_pooled) = self.encode_one(&self.g, &gc, 0, layer_idx, dev)?;
         let (l_out, _) = self.encode_one(&self.l, &lc, EOS, layer_idx, dev)?;
         let cut = l_out.dim(1)?.min(g_out.dim(1)?);

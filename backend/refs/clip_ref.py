@@ -1,12 +1,13 @@
 # SDXL's two text encoders inside ComfyUI, for making rustyui's bit for bit: for CLIP-G and CLIP-L,
 # the embeddings, every op of layer 0, what SDPA receives (and which backend torch picks for it),
 # the final layer norm, the projection, and CLIPTextEncode's conditioning and pooled output, for the
-# README lighthouse prompt (backend/refs/fixtures/readme-graph.json, node 2). Started as the server
-# starts (main.py); read-only apart from the output file.
-#   python clip_ref.py OUT.safetensors
+# README lighthouse prompt (backend/refs/fixtures/readme-graph.json, node 2), or node 2 of another
+# graph. Started as the server starts (main.py); read-only apart from the output file.
+#   python clip_ref.py OUT.safetensors [GRAPH.json]
 import sys, os, json
 
 OUT = sys.argv[1]
+GRAPH = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures/readme-graph.json")
 COMFY = os.environ.get("COMFYUI_DIR", ".")
 sys.argv = ["main.py"]
 os.chdir(COMFY)
@@ -17,7 +18,7 @@ import comfy.sd  # noqa: E402
 import folder_paths  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 
-graph = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures/readme-graph.json")))
+graph = json.load(open(GRAPH))
 graph = graph.get("prompt", graph)
 prompt = graph["2"]["inputs"]["text"]
 ckpt = folder_paths.get_full_path_or_raise("checkpoints", graph["1"]["inputs"]["ckpt_name"])

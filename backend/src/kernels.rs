@@ -3075,7 +3075,8 @@ pub fn torch_mem_eff_attention(
     };
     let (qs, ks) = (strides(m), strides(n));
     // preprocess_mask: rows padded with zeros to a multiple of 8 floats, then expanded over batch
-    // and heads (stride 0 for both, the batch's stride being the one SDPA's view keeps)
+    // and heads: an expanded dimension of size 1 gets stride 0, so a batch of more than one reads
+    // the one mask for every sequence, and a batch of one keeps the padded view's own stride
     // a (H, M, N) mask is one per head (SAM3's box bias), its rows padded likewise
     let per_head = mask.is_some_and(|mk| mk.rank() == 3);
     let mask = match mask {
@@ -3095,7 +3096,7 @@ pub fn torch_mem_eff_attention(
     };
     let bs = mask.as_ref().map_or([0i64; 3], |mk| {
         let row = mk.dim(mk.rank() - 1).unwrap_or(n) as i64;
-        [mk.elem_count() as i64, if per_head { m as i64 * row } else { 0 }, row]
+        [if b > 1 { 0 } else { mk.elem_count() as i64 }, if per_head { m as i64 * row } else { 0 }, row]
     });
     let scale = (1.0f64 / (kd as f64).sqrt()) as f32;
     let out = Tensor::zeros((b, m, h * kd), dt, q.device())?;

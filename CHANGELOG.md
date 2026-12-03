@@ -25,6 +25,10 @@ All notable changes to rustyui are listed here. The format follows
 
 ### Fixed
 
+- SDXL: a prompt with weights (`(word:1.2)`) or longer than one 77-token chunk runs CLIP on more
+  than one sequence, and the attention read its causal mask past the end for every sequence after
+  the first (the mask's batch stride was its size, where torch's expand makes it 0). Such prompts
+  now give ComfyUI's pictures again.
 - LTX-2.3: the published fp8 DiT (Kijai's `fp8_scaled` file) gives ComfyUI's frames and sound. Its
   audio and cross-modal layers ask for full-precision multiplies, which rustyui ran in fp8.
 - Anima: a prompt under 64 tokens ran Qwen3's attention on the memory-efficient kernel where

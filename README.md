@@ -193,7 +193,9 @@ as ComfyUI does. The fp8 file of the same repository
 frames and sound too, on the example above and with guides: its video layers multiply in fp8 and
 its audio and cross-modal layers in bf16 (`full_precision_matrix_mult`), as ComfyUI runs them.
 With LoRAs on this file ComfyUI's numbers depend on which layers its DynamicVRAM keeps on the card
-between calls, and rustyui does not reproduce them yet; use the bf16 file for LoRAs.
+between calls, so they change from one ComfyUI start to the next (two starts of the same graph and
+seed differed in 30.6 million of 42.3 million values, 2026-12-03; with `--disable-dynamic-vram` they
+repeat exactly). rustyui does not reproduce either yet; use the bf16 file for LoRAs.
 
 ## Supported nodes
 

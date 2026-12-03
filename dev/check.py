@@ -27,8 +27,13 @@ Options:
   --set NAME=VALUE     give every input called NAME this value (ckpt_name, lora_name, model_name, ...)
   --cycles N           turns per engine and graph (default 3)
   --no-prewarm         skip the uncounted first turn that fills the page cache and compile caches
+  --no-read-first      do not read the graph's model files into the page cache before each turn
   --out DIR            where logs, outputs and results.jsonl go (default: check-out/)
   --report DIR         print the table of an earlier run again
+
+Before each turn the model files the graph names are read once, so both engines start with them in
+the page cache: an engine that keeps a 40 GB model in its own memory pushes the file's pages out,
+and the next turn would pay for reading it from the disk again.
 
 Leave the card alone while it runs: a run during which another program's memory on the card moved
 by more than 200 MiB is marked, and the table says it is not a valid measurement. rustyui asks a
@@ -91,6 +96,16 @@ def prepare(path, sets):
             prompt = (k, "text")
         todo += [v[0] for f, v in g[k]["inputs"].items() if isinstance(v, list) and f in ("positive", "conditioning", "conditioning_1")]
     return name, g, seeds, prompt
+
+
+def model_files(g, folders):
+    """the files a graph's inputs name, found in any subfolder of the models folders"""
+    names = {v for n in g.values() for v in n["inputs"].values() if isinstance(v, str) and "." in v and "\n" not in v}
+    found = set()
+    for top in folders:
+        for sub in (os.listdir(top) if os.path.isdir(top) else []):
+            found |= {os.path.realpath(os.path.join(top, sub, n)) for n in names if os.path.isfile(os.path.join(top, sub, n))}
+    return sorted(found)
 
 
 def start(engine, a, logf):
@@ -181,6 +196,11 @@ async def turn(a, path, engine, cyc, measured=True):
     base, tag = "http://127.0.0.1:%d" % PORT[engine], "%s_%s_%d" % (name, engine, cyc)
     logp = "%s/logs/%s.log" % (a.out, tag)
     logf = open(logp, "w")
+    if not a.no_read_first:
+        files, t = model_files(g0, [a.models, a.comfy + "/models"]), time.time()
+        subprocess.run(["cat"] + files, stdout=subprocess.DEVNULL)
+        if time.time() - t > 2:
+            print("  %d model files read in %.1f s" % (len(files), time.time() - t), flush=True)
     vram0, apps0 = card(), apps()
     smi = None
     if vram0:
@@ -339,6 +359,7 @@ def main():
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     ap.add_argument("--cycles", type=int, default=3)
     ap.add_argument("--no-prewarm", action="store_true")
+    ap.add_argument("--no-read-first", action="store_true")
     ap.add_argument("--limit", type=int, default=1800, help="seconds a run may take (default 1800)")
     ap.add_argument("--out", default="check-out")
     ap.add_argument("--report", metavar="DIR")

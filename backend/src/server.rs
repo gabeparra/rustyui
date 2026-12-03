@@ -798,7 +798,7 @@ fn object_info(models: &Path, node: Option<&str>, prefix: &str, no_video: bool) 
             "Resizes to an exact size (lanczos, as Pillow does it).",
             vec![
                 ("image", ty("IMAGE")),
-                ("upscale_method", json!([["lanczos", "bilinear"]])),
+                ("upscale_method", json!([["lanczos", "bilinear", "bicubic"]])),
                 ("width", json!(["INT", {"default": 512, "min": 0, "max": 16384, "step": 1}])),
                 ("height", json!(["INT", {"default": 512, "min": 0, "max": 16384, "step": 1}])),
                 ("crop", json!([["disabled"]])),
@@ -812,7 +812,7 @@ fn object_info(models: &Path, node: Option<&str>, prefix: &str, no_video: bool) 
             "Resizes to about this many megapixels at the picture's aspect.",
             vec![
                 ("image", ty("IMAGE")),
-                ("upscale_method", json!([["lanczos", "bilinear"]])),
+                ("upscale_method", json!([["lanczos", "bilinear", "bicubic"]])),
                 ("megapixels", json!(["FLOAT", {"default": 1.0, "min": 0.01, "max": 16.0, "step": 0.01}])),
                 ("resolution_steps", json!(["INT", {"default": 1, "min": 1, "max": 256, "advanced": true}])),
             ],

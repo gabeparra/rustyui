@@ -116,13 +116,18 @@ pub(super) fn latent_upscale(z: &Tensor, width: usize, height: usize, method: &s
 
 /// comfy.utils.common_upscale with crop "disabled" on an IMAGE (b, 3, h, w) in [0, 1]. lanczos
 /// goes through 8 bits and Pillow as ComfyUI's does, so even the same size comes back quantized
-/// (Pillow hands back a copy); bilinear is torch's CPU F.interpolate, bit for bit.
+/// (Pillow hands back a copy); bilinear and bicubic are torch's CPU F.interpolate, bit for bit.
 pub(super) fn resize_image(img: &Tensor, w: usize, h: usize, method: &str, dev: &Device) -> Result<Tensor> {
     let (b, _, ih, iw) = img.dims4()?;
-    if !matches!(method, "lanczos" | "bilinear") {
-        bail!("resizing with {method} is not implemented yet (lanczos and bilinear are)");
+    if !matches!(method, "lanczos" | "bilinear" | "bicubic") {
+        bail!("resizing with {method} is not implemented yet (lanczos, bilinear and bicubic are)");
     }
     anyhow::ensure!(w > 0 && h > 0, "cannot resize to {w}x{h}");
+    if method == "bicubic" {
+        // torch's CPU F.interpolate, which sums alike in either memory order for float
+        let x: Vec<f32> = img.to_dtype(DType::F32)?.contiguous()?.flatten_all()?.to_vec1()?;
+        return Ok(Tensor::from_vec(crate::torchcpu::interpolate_cubic(&x, &[b, 3, ih, iw], &[h, w])?, (b, 3, h, w), dev)?);
+    }
     let data = img.permute((0, 2, 3, 1))?.flatten_all()?.to_vec1::<f32>()?;
     let mut out = Vec::with_capacity(b * h * w * 3);
     for i in 0..b {
@@ -531,6 +536,7 @@ impl Engine {
     fn image_resize_kj(&mut self, inp: &serde_json::Map<String, Value>) -> Result<Vec<Val>> {
         let (mut width, mut height) = (self.int_arg(inp, "width")?, self.int_arg(inp, "height")?);
         let method = self.text_arg(inp, "upscale_method")?;
+        anyhow::ensure!(method != "bicubic", "ImageResizeKJv2: bicubic is not implemented yet (lanczos and bilinear are)");
         let keep = self.text_arg(inp, "keep_proportion")?;
         let crop_position = self.text_arg(inp, "crop_position")?;
         let divisible_by = self.int_arg(inp, "divisible_by")?;

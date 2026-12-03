@@ -453,7 +453,8 @@ impl Engine {
                     _ => return Ok(false),
                 },
                 "ImageScale" | "ImageScaleBy" | "ImageResizeKJv2" => {
-                    if inp.get("upscale_method").and_then(|v| v.as_str()) != Some("bilinear") {
+                    // bilinear and bicubic allocate their output in the input's memory format
+                    if !matches!(inp.get("upscale_method").and_then(|v| v.as_str()), Some("bilinear" | "bicubic")) {
                         return Ok(false);
                     }
                     link = inp.get("image").cloned();
@@ -914,13 +915,20 @@ impl Engine {
     }
 
     /// common_upscale of an IMAGE (b, 3, h, w) to `w` x `h` without a crop, by "lanczos" (PIL's, on
-    /// the picture as bytes, as ComfyUI's lanczos hands it over) or "bilinear" (F.interpolate)
+    /// the picture as bytes, as ComfyUI's lanczos hands it over), "bilinear" or "bicubic"
+    /// (F.interpolate on the CPU; float bicubic sums alike in either memory order)
     fn resize_image(&mut self, img: &Tensor, method: &str, w: usize, h: usize, node: &str) -> Result<Tensor> {
-        if !matches!(method, "lanczos" | "bilinear") || w == 0 || h == 0 {
-            bail!("{node}: only lanczos or bilinear to a size of at least 1x1 is implemented (got {method}, {w}x{h})");
+        if !matches!(method, "lanczos" | "bilinear" | "bicubic") || w == 0 || h == 0 {
+            bail!("{node}: only lanczos, bilinear or bicubic to a size of at least 1x1 is implemented (got {method}, {w}x{h})");
         }
         let t = Instant::now();
         let (b, _, ih, iw) = img.dims4()?;
+        if method == "bicubic" {
+            let x: Vec<f32> = img.to_dtype(DType::F32)?.contiguous()?.flatten_all()?.to_vec1()?;
+            let out = crate::torchcpu::interpolate_cubic(&x, &[b, 3, ih, iw], &[h, w])?;
+            self.timings.push(("bicubic resize".to_string(), t.elapsed().as_secs_f64()));
+            return Ok(Tensor::from_vec(out, (b, 3, h, w), &self.dev)?);
+        }
         let data = img.permute((0, 2, 3, 1))?.flatten_all()?.to_vec1::<f32>()?;
         let mut out = Vec::with_capacity(b * h * w * 3);
         for i in 0..b {

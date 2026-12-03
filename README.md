@@ -220,7 +220,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `RepeatLatentBatch` | a batch of copies, e.g. img2img variations from one picture. Not yet: `LatentFromBatch` and `LatentBatch`, whose batch_index picks each latent's noise |
 | `LoadImage`, `LoadImageMask`, `SetLatentNoiseMask`, `VAEEncodeForInpaint`, `ImagePadForOutpaint` | img2img, inpainting and outpainting (the padded picture's feathered mask into either masked encode) |
 | `UpscaleModelLoader`, `ImageUpscaleWithModel` | tiled 512 px with 32 px of overlap, as `comfy.utils.tiled_scale` |
-| `ImageScale`, `ImageScaleBy`, `ImageScaleToTotalPixels` | `lanczos`, `bilinear` |
+| `ImageScale`, `ImageScaleBy`, `ImageScaleToTotalPixels` | `lanczos`, `bilinear`, `bicubic` |
 | `SaveImage`, `PreviewImage` | ComfyUI's file naming and PNG text chunks; a preview goes to `temp/` beside the models folder, as ComfyUI keeps it |
 
 **Masks, regions and hooks (SDXL)**

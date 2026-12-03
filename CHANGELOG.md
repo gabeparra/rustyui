@@ -25,6 +25,7 @@ All notable changes to rustyui are listed here. The format follows
 - `RepeatLatentBatch`, checked against ComfyUI.
 - `bicubic` in `LatentUpscale` and `LatentUpscaleBy`, and `LatentBlend` of two latent sizes, as torch's
   CPU kernel computes it.
+- `bicubic` in `ImageScale`, `ImageScaleBy` and `ImageScaleToTotalPixels`.
 - `KSamplerAdvanced` for SDXL: start and end steps, noise off and leftover noise, as two-pass
   workflows use it.
 - LTX-2.3: `LTXVAddGuide`'s `attention_mask` and IC-LoRA parameters (`GetICLoRAParameters`, an

@@ -234,6 +234,9 @@ pub struct CondProps {
     /// CLIPTextEncodeSDXL's 'height', 'width', 'crop_h', 'crop_w', 'target_height' and
     /// 'target_width', in the order SDXL.encode_adm embeds them; none: the latent's size and no crop
     pub adm_sizes: Option<[f32; 6]>,
+    /// 'control_apply_to_uncond' (the old ControlNetApply): a negative without a control of its own
+    /// takes this prompt's when sampling starts (apply_empty_x_to_equal_area)
+    pub control_apply_to_uncond: bool,
 }
 
 impl CondProps {

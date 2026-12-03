@@ -28,6 +28,7 @@ pub const COND_NODES: &[&str] = &[
     "ControlNetLoader",
     "SetUnionControlNetType",
     "ControlNetApplyAdvanced",
+    "ControlNetApply",
 ];
 
 /// A mask as (batch, height, width) and its values, read off the card
@@ -304,6 +305,37 @@ impl Engine {
                 let ty = self.text_arg(inp, "type")?;
                 let types = crate::controlnet::UNION_TYPES.iter().position(|t| *t == ty).into_iter().collect();
                 vec![Val::ControlNet(Rc::new((cn.0.clone(), types)))]
+            }
+            "ControlNetApply" => {
+                // nodes.py's deprecated ControlNetApply: a control (its own copy for each prompt,
+                // over any it had, the whole of the steps) on the positive only, marked to reach a
+                // negative that has none (control_apply_to_uncond); strength 0 hands it on untouched
+                let conds = self.cond_in(inp, "conditioning", class)?;
+                let strength = self.float_arg(inp, "strength")?;
+                if strength == 0.0 {
+                    return Ok(Some(vec![Val::Cond(conds)]));
+                }
+                let Val::ControlNet(cn) = self.input(inp, "control_net")? else {
+                    bail!("ControlNetApply: control_net is not a ControlNet")
+                };
+                let Val::Image(image) = self.input(inp, "image")? else { bail!("ControlNetApply: image is not an image") };
+                let nhwc = self.image_nhwc(inp, "image")?;
+                let mut out = vec![];
+                for c in conds.iter() {
+                    let mut c = c.clone();
+                    c.props.control = Some(Rc::new(crate::controlnet::ControlApply {
+                        net: cn.0.clone(),
+                        types: cn.1.clone(),
+                        image: image.clone(),
+                        nhwc,
+                        strength,
+                        range: (0.0, 1.0),
+                        prev: c.props.control.clone(),
+                    }));
+                    c.props.control_apply_to_uncond = true;
+                    out.push(c);
+                }
+                vec![Val::Cond(Rc::new(out))]
             }
             "ControlNetApplyAdvanced" => {
                 // a control on every prompt of both sides; prompts that had the same control before

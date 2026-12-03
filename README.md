@@ -231,7 +231,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 
 | Node | Notes |
 |---|---|
-| `ControlNetLoader`, `SetUnionControlNetType`, `ControlNetApplyAdvanced` | one control picture per apply; applies chain; start and end percent |
+| `ControlNetLoader`, `SetUnionControlNetType`, `ControlNetApplyAdvanced`, `ControlNetApply` | one control picture per apply; applies chain; start and end percent; the old `ControlNetApply`'s control reaching the negative as ComfyUI hands it on |
 | `Canny` | as kornia runs it |
 | `DepthAnythingV2Preprocessor` (comfyui_controlnet_aux) | checkpoint in `models/depth_anything/` or the pack's `ckpts/depth-anything/` |
 

@@ -1078,7 +1078,27 @@ impl Engine {
     /// then the sampler. Returns the samples after process_latent_out (on the card) and the
     /// denoised latent the sampler's callback last saw (before it).
     fn sample_sdxl(&mut self, s: &SampleSpec, latent: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (m, pos, neg) = (s.model, s.pos, s.neg);
+        let (m, pos) = (s.model, s.pos);
+        // process_conds' apply_empty_x_to_equal_area for 'control': with no negative prompt
+        // holding a control, each control a ControlNetApply put on a positive one (marked
+        // control_apply_to_uncond) goes onto the negative prompts in turn, a later one replacing an
+        // earlier on the same prompt; the object itself, so both sides share it
+        let neg_filled;
+        let neg = {
+            let marked: Vec<Rc<ControlApply>> =
+                pos.iter().filter(|c| c.props.control_apply_to_uncond).filter_map(|c| c.props.control.clone()).collect();
+            if !marked.is_empty() && !s.neg.is_empty() && s.neg.iter().all(|c| c.props.control.is_none()) {
+                let mut n: Vec<Cond> = s.neg.iter().cloned().collect();
+                let len = n.len();
+                for (x, ca) in marked.into_iter().enumerate() {
+                    n[x % len].props.control = Some(ca);
+                }
+                neg_filled = Rc::new(n);
+                &neg_filled
+            } else {
+                s.neg
+            }
+        };
         let (seed, steps, cfg, denoise) = (s.seed, s.steps, s.cfg, s.denoise);
         let (sampler, scheduler) = (s.sampler.to_string(), s.scheduler.to_string());
         anyhow::ensure!(!pos.is_empty() && !neg.is_empty(), "KSampler: a side has no conditioning");

@@ -6207,5 +6207,56 @@
   ],
   "essentials_category": null,
   "has_intermediate_output": false
+ },
+ "ControlNetApply": {
+  "input": {
+   "required": {
+    "conditioning": [
+     "CONDITIONING"
+    ],
+    "control_net": [
+     "CONTROL_NET"
+    ],
+    "image": [
+     "IMAGE"
+    ],
+    "strength": [
+     "FLOAT",
+     {
+      "default": 1.0,
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.01
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "conditioning",
+    "control_net",
+    "image",
+    "strength"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "CONDITIONING"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "CONDITIONING"
+  ],
+  "name": "ControlNetApply",
+  "display_name": "Apply ControlNet (DEPRECATED)",
+  "description": "",
+  "python_module": "nodes",
+  "category": "model/conditioning/controlnet",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "deprecated": true,
+  "search_aliases": []
  }
 }

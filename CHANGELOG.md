@@ -12,11 +12,18 @@ All notable changes to rustyui are listed here. The format follows
   rustyui-backend and shows the result in ComfyUI.
 - The README's install paths, including ComfyUI's official editor (`comfyui-frontend-package`)
   served by the backend with `--frontend`.
+- Nodes: `PreviewImage`, `ImageInvert`, `ImageBatch`, `EmptyImage`, `ImageCrop`,
+  `RepeatImageBatch`, `ImageFlip`, `ImageRotate`, `ConditioningZeroOut`, `PrimitiveString`,
+  `PrimitiveInt`, `PrimitiveFloat` and `PrimitiveBoolean`, each checked against ComfyUI.
+- `debug-anima`, every stage of an Anima graph against a capture from ComfyUI.
 - LTX-2.3: CFG above 1 together with image guides (`LTXVAddGuide` with `CFGGuider` or
   `LTXVDualCFGGuider`), the negative and the prompt as one batch as ComfyUI's server runs them.
 
 ### Fixed
 
+- Anima: a prompt under 64 tokens ran Qwen3's attention on the memory-efficient kernel where
+  ComfyUI's torch takes its math path, which moved every picture (PSNR 31.5 dB against ComfyUI's).
+  Anima's pictures are now ComfyUI's, value for value.
 - A prompt sent from inside a running ComfyUI no longer waits for ComfyUI's queue to empty, which
   holds that very prompt.
 
@@ -45,7 +52,7 @@ All notable changes to rustyui are listed here. The format follows
 
 ### In progress
 
-- Anima (DiT, Qwen3-0.6B text encoder, Wan 2.1 VAE): implemented, not yet checked against ComfyUI.
+- LTX-2.3: the published fp8 DiT runs but does not match ComfyUI yet; the bf16 one does.
 
 ## [0.1.0]
 

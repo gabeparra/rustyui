@@ -38,11 +38,12 @@ rustyui is a work in progress. It is developed and tested on Linux with NVIDIA G
 capability 8.9, mostly an RTX 4090 and an RTX 4070 Ti SUPER); other setups are untested.
 
 - **Works today:** SDXL (text to image, img2img, inpainting, the hires fix, LoRAs, embeddings,
-  ControlNet and the other nodes listed under [Supported nodes](#supported-nodes)), ComfyUI's API,
-  the editor, and the LTX-2.3 workflows described under
+  ControlNet and the other nodes listed under [Supported nodes](#supported-nodes)), Anima text to
+  image, ComfyUI's API, the editor, and the LTX-2.3 workflows described under
   [How it matches ComfyUI](#how-it-matches-comfyui), checked against ComfyUI as described there.
 - **Partial:** LTX-2.3 (`t2v` from the command line is silent; the published fp8 DiT runs but
-  does not match ComfyUI, the bf16 one does) and Anima (implemented, not yet checked against ComfyUI).
+  does not match ComfyUI, the bf16 one does) and Anima (no LoRAs on the text encoder, no denoise
+  below 1, one picture a batch).
 - **Not there yet:** other model families (SD 1.5, SD3, Flux and so on), any node not listed, and
   anything that is not Linux and NVIDIA. See [Limitations and roadmap](#limitations-and-roadmap).
 - There are no release binaries; it is built from source. Expect rough edges and changes.
@@ -153,7 +154,7 @@ pass. Change `ckpt_name` and `lora_name` to files you have.
 | SAM 3 | Supported, as ComfyUI-RMBG's SAM3Segment |
 | RIFE 4.7 and 4.9 | Supported, as ComfyUI-Frame-Interpolation's RIFE VFI |
 | LTX-2.3 audio-video (distilled DiT, Gemma 3 text encoder, video and audio VAEs, latent upscalers) | In progress: the workflows below match ComfyUI; the fp8 DiT does not yet |
-| Anima (DiT, Qwen3-0.6B text encoder, Wan 2.1 VAE) | In progress: implemented, not yet checked against ComfyUI |
+| Anima (DiT, Qwen3-0.6B text encoder, Wan 2.1 VAE) | Text to image, matching ComfyUI (see the Anima nodes below) |
 | Gemma 3 instruct, GGUF | Optional, for the prompt writer only |
 
 Models are read from a folder laid out like ComfyUI's `models/`, by the names a graph uses:
@@ -257,12 +258,15 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `VAEDecode`, `LTXVAudioVAEDecode` | |
 | `CreateVideo`, `SaveVideo` | sRGB, 8 bit; H.264 and AAC in an MP4, with the graph inside |
 
-**Anima (in progress)**
+**Anima**
 
 `CLIPLoader` (Qwen3-0.6B), `UNETLoader`, `CLIPTextEncode`, `EmptyLatentImage`, `KSampler`
-(`euler` or `er_sde`; `simple` or `beta`), `VAELoader` and `VAEDecode` with the Wan 2.1 VAE. The
-prompt's tokens match ComfyUI's; the rest has not been checked against ComfyUI yet. Not yet: LoRAs
-on the text encoder, denoise below 1, batches.
+(`euler` or `er_sde`; `simple` or `beta`), `VAELoader` and `VAEDecode` with the Wan 2.1 VAE. Checked
+on an RTX 4090 against ComfyUI 0.39.0 with circlestone-labs' published `anima-base-v1.0`,
+`qwen_3_06b_base` and `qwen_image_vae` files and two fine-tunes, at 1024x1024, 832x1216 and
+1216x832, prompts of 1 to 121 tokens, CFG 3 to 4.5: every picture identical to ComfyUI's, and on
+the way the text encoder, the LLM adapter, every DiT block, each sampler step and the VAE decode
+(`debug-anima`). Not yet: LoRAs on the text encoder, denoise below 1, batches.
 
 **Utilities**
 
@@ -451,6 +455,8 @@ Diagnostic variables:
 | `RUSTYUI_PROFILE=1` | time each kind of layer |
 | `RUSTYUI_NO_FLASH=1`, `RUSTYUI_NO_LT=1` | fall back from FlashAttention and from cuBLASLt, for comparison |
 | `RUSTYUI_ONE_MODEL=1` | let every other model go before each one loads, one model in VRAM at a time |
+| `RUSTYUI_NO_PIN=1` | keep no page-locked copy of LTX-2.3's streamed blocks, of Gemma 3's layers or of the text projection: every upload reads the file again |
+| `RUSTYUI_NO_SPREAD=1` | keep the DiT's first blocks on the card and stream the last ones, instead of spreading the ones that stay among the streamed ones, for comparison |
 | `RUSTYUI_MMAP_LOAD=1` | load the image models' weights from the memory-mapped file as before (pageable copies), for comparison |
 | `RUSTYUI_BATCH_CFG=1` | batch the prompt and the negative even past ComfyUI's 4x padding limit (same arithmetic, one pass) |
 | `RUSTYUI_DUMP_NODES=FILE` | write every node's output tensors, for `backend/refs/cmp_nodes.py` |
@@ -712,7 +718,7 @@ download instructions for Intel MKL, Intel IPP ICV and PyAV's FFmpeg.
 ## Limitations and roadmap
 
 - Linux and NVIDIA only, built and tested on compute capability 8.9.
-- Image models: SDXL, plus Anima in progress. No SD 1.5, SD3, Flux or other families yet.
+- Image models: SDXL and Anima. No SD 1.5, SD3, Flux or other families yet.
 - Only the nodes listed above. There is no Python host: custom nodes are ported to Rust one at a
   time, each as its pack defines it, and a graph with a node not ported yet is refused, with the
   node's name.
@@ -726,7 +732,7 @@ download instructions for Intel MKL, Intel IPP ICV and PyAV's FFmpeg.
 
 Next:
 
-- [ ] Anima checked against ComfyUI, then its LoRAs on the text encoder and denoise below 1
+- [ ] Anima's LoRAs on the text encoder, denoise below 1 and batches
 - [ ] more of ComfyUI's core nodes and of the common node packs, each checked against ComfyUI
 - [ ] where a pack makes ComfyUI faster (SageAttention and the like), the same natively, with
       ComfyUI's results

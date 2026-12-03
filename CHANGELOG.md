@@ -50,6 +50,13 @@ All notable changes to rustyui are listed here. The format follows
   output.
 - LTX-2.3: a sampling that runs out of memory part-way keeps more memory free and starts over
   instead of failing the job.
+- LTX-2.3: Gemma 3's layers and the text projection stay in page-locked RAM between prompts and
+  upload a layer ahead, and the DiT blocks that stay on the card are spread among the streamed ones.
+  On an RTX 4090 against ComfyUI 0.39.0, with identical output, the video example takes 11.5 s
+  against 12.5 s for a new seed and 13.0 s against 14.0 s for a new prompt (it trailed at 15.4 s),
+  and its 8 steps 9.46 s (10.46 s before; ComfyUI 8.98 s).
+- `dev/check.py` reads each graph's model files into the page cache before every turn, compares
+  PreviewImage's pictures, and counts only the samplers' progress as sampling steps.
 - `debug-passes` checks the fast kernels bit for bit against the forms they replace.
 
 ### In progress

@@ -582,24 +582,30 @@ batch through the guide-masked attention, as ComfyUI's server runs them).
 
 ## Performance
 
-Measured on 2026-11-24 on an RTX 4090 (24 GB), rustyui at commit 7462c3e against ComfyUI 0.39.0 with
-default flags, the same graph, seed and files in both, and the same output from both (all 27 images
-compared, identical to the pixel). Each figure is the median of three runs; "from process start" means
-starting the engine and waiting for the finished file, with the model files already in the page cache.
-The desktop was using the card too (about 5.8 GB and 15 to 20 percent of it), for both engines alike.
-Other hardware and versions will differ.
+Measured on 2026-12-03 on an RTX 4090 (24 GB), rustyui at commit 40082ba against ComfyUI 0.39.0
+(torch 2.11.0+cu130) with default flags, by [`dev/check.py`](dev/check.py): the same graph, seed and
+files in both, and the same output from both (every picture, frame and sound sample compared: all
+identical). Each figure is the median of three runs; "from process start" means starting the engine
+and waiting for the finished file, with the model files already in the page cache. The desktop held
+about 3.4 GB of the card, for both engines alike. Other hardware and versions will differ.
 
 | SDXL graph | | ComfyUI | rustyui |
 |---|---|---|---|
-| [`lighthouse.png`](docs/examples/lighthouse.png), 1216x832, 30 steps | from process start | 12.4 s | 5.2 s |
-| | warm, new seed | 4.0 s | 3.5 s |
-| | the 30 sampling steps | 3.5 s | 3.3 s |
-| two LoRAs, 1024x1792, 30 steps | from process start | 16.7 s | 8.4 s |
-| | warm, new seed | 7.1 s | 6.3 s |
-| | the 30 sampling steps | 6.4 s | 5.9 s |
-| [`lighthouse-hires.json`](docs/examples/lighthouse-hires.json), to 1824x1248 | from process start | 20.7 s | 13.1 s |
-| | warm, new seed | 11.3 s | 10.3 s |
-| | the sampling steps of both passes | 7.5 s | 7.0 s |
+| [`lighthouse.png`](docs/examples/lighthouse.png), 1216x832, 30 steps | from process start | 9.8 s | 4.1 s |
+| | warm, new seed | 3.27 s | 2.88 s |
+| | the 30 sampling steps | 2.89 s | 2.69 s |
+| two LoRAs, 1024x1792, 30 steps | from process start | 13.2 s | 6.6 s |
+| | warm, new seed | 5.81 s | 5.17 s |
+| | the 30 sampling steps | 5.17 s | 4.84 s |
+| [`lighthouse-hires.json`](docs/examples/lighthouse-hires.json), to 1824x1248 | from process start | 16.4 s | 10.7 s |
+| | warm, new seed | 9.30 s | 8.50 s |
+| | the sampling steps of both passes | 6.11 s | 5.72 s |
+
+| Anima, 1024x1024, 30 steps (`anima-base-v1.0`) | ComfyUI | rustyui |
+|---|---|---|
+| from process start | 13.5 s | 8.0 s |
+| warm, new seed | 6.62 s | 6.69 s |
+| the 30 sampling steps | 6.36 s | 6.39 s |
 
 How quickly each engine lets the card go, measured on 2026-11-12 on the same card against the same
 ComfyUI (median of three runs, every image identical to ComfyUI's). The last column says which rustyui
@@ -626,38 +632,39 @@ copies of each of CLIP-G's fused attention projections. On the two-LoRA graph th
 loads in 0.72 s (0.95 s before) and a cold run takes 8.8 s from process start (9.0 s before).
 
 From a cold start rustyui is done in about 40 to 65 percent of ComfyUI's time: the server answers in
-0.2 s against about 6 s, and its GPU kernels come from a compile cache kept in its own cache folder.
-Warm, with the models already loaded, a run takes 87 to 92 percent of ComfyUI's time and the sampling
-steps themselves 93 percent. The matrix products, convolutions and attention are the same kernels in
-both and take the same time; rustyui spends less on the small passes between them (adds, norms, the
-copies between feature maps and tokens), waits less between kernels, and computes each
-cross-attention's projection of the prompt once for a sampler run where ComfyUI computes it at every
-step. When the work stops, rustyui lets the card go: it unloads its models after 90 s without work
-and exits after 120 s with no request, so the card was back to its idle memory 131 s after the last job,
-where ComfyUI keeps its models (7.1 GB here) until it is stopped.
+0.2 s against about 5 s, and its GPU kernels come from a compile cache kept in its own cache folder.
+Warm, with the models already loaded, an SDXL run takes 88 to 91 percent of ComfyUI's time and the
+sampling steps themselves 93 to 94 percent. The matrix products, convolutions and attention are the
+same kernels in both and take the same time; rustyui spends less on the small passes between them
+(adds, norms, the copies between feature maps and tokens), waits less between kernels, and computes
+each cross-attention's projection of the prompt once for a sampler run where ComfyUI computes it at
+every step. Anima's steps take the same time in both (rustyui 0.5 percent slower). When the work
+stops, rustyui lets the card go: it unloads its models after 90 s without work and exits after 120 s
+with no request, where ComfyUI keeps its models (7.1 GB for SDXL) until it is stopped.
 
 LTX-2.3 with the published 42 GB bf16 DiT listed under [Supported models](#supported-models) does not
 fit on a 24 GB card, so rustyui keeps as many of its 48 blocks on the card as leave room for the work
-(18 or 19 here, with the desktop holding 5.8 GB) and streams the rest every step from page-locked
-memory, one block ahead. On the [video example](#examples) (640x448, 153 frames, 8 steps), measured on
-2026-11-25 at commit 575afb9 the same way as the table above, with all 9 videos identical to ComfyUI's
-in every frame and sound sample:
+(21 here) and streams the rest every step from page-locked memory, one block ahead, the blocks that
+stay spread evenly among the streamed ones so that each upload overlaps the blocks before it. Gemma 3's
+layers and the text projection (8.9 GB) stay in page-locked RAM between prompts too, so a new prompt
+is encoded in 0.65 s whatever the page cache holds. On the [video example](#examples) (640x448, 153
+frames, 8 steps), with all 9 videos from each file identical to ComfyUI's in every frame and sound
+sample:
 
-| LTX-2.3 image to video | ComfyUI | rustyui |
-|---|---|---|
-| from process start | 47.8 s | 35.5 s |
-| warm, new seed | 17.2 s | 15.6 s |
-| warm, new prompt | 19.2 s | 20.1 s |
-| the 8 sampling steps | 12.9 s | 12.6 s |
+| LTX-2.3 image to video | ComfyUI, bf16 DiT | rustyui, bf16 DiT | ComfyUI, fp8 DiT | rustyui, fp8 DiT |
+|---|---|---|---|---|
+| from process start | 32.2 s | 21.7 s | 27.6 s | 15.6 s |
+| warm, new seed | 12.5 s | 11.5 s | 10.1 s | 9.1 s |
+| warm, new prompt | 14.0 s | 13.0 s | 11.7 s | 10.6 s |
+| the 8 sampling steps | 8.98 s | 9.46 s | 6.91 s | 7.14 s |
 
-A new prompt is the one row where rustyui is behind: it reads Gemma 3's weights from the file again for
-every prompt, and with memory short part of the file had left the page cache; the three runs took
-19.5, 20.1 and 23.9 s. The video decode and a new prompt let
-only as many of the DiT's blocks leave the card as they need, and the next sampling brings those back.
+The sampling steps are the one row where rustyui is behind, by 3 to 5 percent. ComfyUI 0.39 replays
+each DiT block as a captured CUDA graph (its "model compiler"); rustyui launches every kernel each
+step. The video decode and a new prompt let only as many of the DiT's blocks leave the card as they
+need, and the next sampling brings those back.
 
 An earlier measurement on an RTX 4070 Ti SUPER had the two-LoRA graph at 15.0 s for rustyui against
-41.6 s for ComfyUI, and earlier LTX timings were taken with a DiT file that fits on the card whole.
-Neither has been repeated with the setup above, so they are left out.
+41.6 s for ComfyUI. It has not been repeated with the setup above, so it is left out.
 
 rustyui runs the kernels PyTorch runs, which is what keeps the rounding identical:
 FlashAttention-2 (trimmed, built with torch's flags and split-KV heuristic), cuDNN convolutions

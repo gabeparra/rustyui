@@ -77,6 +77,8 @@ When you port a node or a model:
   file the code follows in the module's doc comment.
 - Compare against a real ComfyUI render of the same graph. `rustyui-backend compare a.png b.png`
   prints the mean and max pixel difference and the PSNR; include those numbers in the pull request.
+  With a ComfyUI checkout on the same machine, `dev/check.py --comfy DIR GRAPH.json` renders the
+  graph in both engines, compares every value and times both; its table belongs in the pull request.
 - For bit-exact work, capture reference tensors from ComfyUI as the scripts in `backend/refs/` do,
   and add a `debug-*` command that compares against them.
 - A change that is meant only to be faster keeps every output value: `rustyui-backend debug-passes`

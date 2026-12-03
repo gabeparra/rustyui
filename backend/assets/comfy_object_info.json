@@ -6258,5 +6258,94 @@
   "has_intermediate_output": false,
   "deprecated": true,
   "search_aliases": []
+ },
+ "ImagePadForOutpaint": {
+  "input": {
+   "required": {
+    "image": [
+     "IMAGE"
+    ],
+    "left": [
+     "INT",
+     {
+      "default": 0,
+      "min": 0,
+      "max": 16384,
+      "step": 8
+     }
+    ],
+    "top": [
+     "INT",
+     {
+      "default": 0,
+      "min": 0,
+      "max": 16384,
+      "step": 8
+     }
+    ],
+    "right": [
+     "INT",
+     {
+      "default": 0,
+      "min": 0,
+      "max": 16384,
+      "step": 8
+     }
+    ],
+    "bottom": [
+     "INT",
+     {
+      "default": 0,
+      "min": 0,
+      "max": 16384,
+      "step": 8
+     }
+    ],
+    "feathering": [
+     "INT",
+     {
+      "default": 40,
+      "min": 0,
+      "max": 16384,
+      "step": 1,
+      "advanced": true
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "image",
+    "left",
+    "top",
+    "right",
+    "bottom",
+    "feathering"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "IMAGE",
+   "MASK"
+  ],
+  "output_is_list": [
+   false,
+   false
+  ],
+  "output_name": [
+   "IMAGE",
+   "MASK"
+  ],
+  "name": "ImagePadForOutpaint",
+  "display_name": "Pad Image for Outpainting",
+  "description": "",
+  "python_module": "nodes",
+  "category": "image/transform",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "search_aliases": [
+   "extend canvas",
+   "expand image"
+  ]
  }
 }

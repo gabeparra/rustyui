@@ -426,12 +426,13 @@ impl Engine {
     /// VFI's encoder runs channels-last on the first). LoadImage, ResizeImagesByLongerEdge and
     /// LTXVPreprocess make NHWC memory; VAEDecode, ImageUpscaleWithModel and lanczos resizes NCHW;
     /// bilinear resizes, ImageFromBatch and DetailerForEach keep their input's (each checked
-    /// against ComfyUI's node, 2026-10-15). ImageBatch, RepeatImageBatch and EmptyImage make NHWC
-    /// memory (torch.cat and repeat lay their result out afresh), ImageInvert, ImageFlip and
-    /// ImageCrop keep their input's order of strides (a crop is not dense, but a convolution after
-    /// it follows that order), and ImageRotate keeps it for a half turn, copies it out as NHWC for
-    /// none and leaves an NCHW order for a quarter turn (what torch's convolutions and elementwise
-    /// ops chose after each, 2026-12-03). Anything else counts as NCHW.
+    /// against ComfyUI's node, 2026-10-15). ImageBatch, RepeatImageBatch, EmptyImage and
+    /// ImagePadForOutpaint make NHWC memory (torch.cat, repeat and torch.ones lay their result out
+    /// afresh), ImageInvert, ImageFlip and ImageCrop keep their input's order of strides (a crop is
+    /// not dense, but a convolution after it follows that order), and ImageRotate keeps it for a
+    /// half turn, copies it out as NHWC for none and leaves an NCHW order for a quarter turn (what
+    /// torch's convolutions and elementwise ops chose after each, 2026-12-03). Anything else
+    /// counts as NCHW.
     pub(super) fn image_nhwc(&self, inputs: &serde_json::Map<String, Value>, name: &str) -> Result<bool> {
         let mut link = inputs.get(name).cloned();
         for _ in 0..64 {
@@ -444,7 +445,7 @@ impl Engine {
                 "LoadImage" | "ResizeImagesByLongerEdge" | "LTXVPreprocess" | "DepthAnythingV2Preprocessor" | "SAM3Segment" => {
                     return Ok(true)
                 }
-                "ImageBatch" | "RepeatImageBatch" | "EmptyImage" => return Ok(true),
+                "ImageBatch" | "RepeatImageBatch" | "EmptyImage" | "ImagePadForOutpaint" => return Ok(true),
                 "ImageFromBatch" | "DetailerForEach" | "ImageInvert" | "ImageFlip" | "ImageCrop" => link = inp.get("image").cloned(),
                 "ImageRotate" => match inp.get("rotation").and_then(|v| v.as_str()) {
                     Some("none") => return Ok(true),

@@ -1,6 +1,6 @@
 //! Nodes that move, combine or show pictures, and the primitive value nodes, each as ComfyUI
-//! defines it: ImageInvert, ImageBatch, EmptyImage, PreviewImage and ConditioningZeroOut
-//! (nodes.py), ImageCrop, RepeatImageBatch, ImageFlip and ImageRotate
+//! defines it: ImageInvert, ImageBatch, EmptyImage, PreviewImage, ConditioningZeroOut and
+//! ImagePadForOutpaint (nodes.py), ImageCrop, RepeatImageBatch, ImageFlip and ImageRotate
 //! (comfy_extras/nodes_images.py), PrimitiveString, PrimitiveInt, PrimitiveFloat and
 //! PrimitiveBoolean (comfy_extras/nodes_primitive.py).
 //!
@@ -26,6 +26,7 @@ pub const IMAGE_NODES: &[&str] = &[
     "PrimitiveBoolean",
     "LatentComposite",
     "ImageCompositeMasked",
+    "ImagePadForOutpaint",
 ];
 
 /// comfy.utils.repeat_to_batch_size for (n, ...) values `per` long each: the first `b` items,
@@ -44,6 +45,31 @@ fn bilinear_planes(v: &[f32], ch: usize, h: usize, w: usize, oh: usize, ow: usiz
         out.extend(crate::resample::resize_bilinear(&rgb, w, h, ow, oh).chunks(3).map(|p| p[0]));
     }
     out
+}
+
+/// ImagePadForOutpaint's mask over the picture's own h x w pixels (the grown border is all ones):
+/// with a feather narrower than half the picture each way, a pixel within `feather` of a side that
+/// grows (left, top, right, bottom) gets ((feather - d) / feather)^2, worked out in f64 as Python
+/// divides and multiplies and then stored as f32; every other pixel 0
+fn outpaint_mask(h: usize, w: usize, sides: [usize; 4], feather: usize) -> Vec<f32> {
+    let [left, top, right, bottom] = sides;
+    let mut t = vec![0f32; h * w];
+    if feather > 0 && feather * 2 < h && feather * 2 < w {
+        for i in 0..h {
+            for j in 0..w {
+                let dt = if top != 0 { i } else { h };
+                let db = if bottom != 0 { h - i } else { h };
+                let dl = if left != 0 { j } else { w };
+                let dr = if right != 0 { w - j } else { w };
+                let d = dt.min(db).min(dl).min(dr);
+                if d < feather {
+                    let v = (feather - d) as f64 / feather as f64;
+                    t[i * w + j] = (v * v) as f32;
+                }
+            }
+        }
+    }
+    t
 }
 
 /// PreviewImage's file name: ComfyUI's prefix with the five letters a node instance draws once
@@ -312,11 +338,59 @@ impl Engine {
                 }
                 vec![Val::Image(Tensor::from_vec(d, (b, 3, h, w), &dev)?)]
             }
+            "ImagePadForOutpaint" => {
+                // nodes.py: the picture on a canvas of 0.5 grown by left, top, right and bottom,
+                // and a (1, H, W) mask of ones there with outpaint_mask over the picture itself
+                let img = image(self, "image")?;
+                let sides =
+                    [self.int_arg(inp, "left")?, self.int_arg(inp, "top")?, self.int_arg(inp, "right")?, self.int_arg(inp, "bottom")?];
+                let feather = self.int_arg(inp, "feathering")?;
+                let [left, top, right, bottom] = sides;
+                let (n, c, h, w) = img.dims4()?;
+                let (nh, nw) = (h + top + bottom, w + left + right);
+                let px: Vec<f32> = img.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                let mut out = vec![0.5f32; n * c * nh * nw];
+                for plane in 0..n * c {
+                    for i in 0..h {
+                        let to = (plane * nh + top + i) * nw + left;
+                        out[to..to + w].copy_from_slice(&px[(plane * h + i) * w..(plane * h + i + 1) * w]);
+                    }
+                }
+                let inner = outpaint_mask(h, w, sides, feather);
+                let mut mask = vec![1f32; nh * nw];
+                for i in 0..h {
+                    mask[(top + i) * nw + left..(top + i) * nw + left + w].copy_from_slice(&inner[i * w..(i + 1) * w]);
+                }
+                vec![Val::Image(Tensor::from_vec(out, (n, c, nh, nw), &dev)?), Val::Mask(Tensor::from_vec(mask, (1, nh, nw), &dev)?)]
+            }
             "PrimitiveString" => vec![Val::Str(self.text_arg(inp, "value")?)],
             "PrimitiveInt" => vec![Val::Int(self.arg(inp, "value")?.as_i64().context("PrimitiveInt: value is not a whole number")?)],
             "PrimitiveFloat" => vec![Val::Float(self.float_arg(inp, "value")?)],
             "PrimitiveBoolean" => vec![Val::Bool(self.flag_arg(inp, "value")?)],
             _ => return Ok(None),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outpaint_mask;
+
+    #[test]
+    fn outpaint_mask_follows_comfyui() {
+        // ComfyUI 0.39's ImagePadForOutpaint on a 6x8 picture grown on the left and at the
+        // bottom, feathering 2: torch.float32 values printed with repr
+        let m = outpaint_mask(6, 8, [8, 0, 0, 8], 2);
+        assert_eq!(&m[0..3], &[1.0, 0.25, 0.0]);
+        assert_eq!(&m[5 * 8..5 * 8 + 3], &[1.0, 0.25, 0.25]);
+        assert_eq!(&m[4 * 8 + 2..4 * 8 + 4], &[0.0, 0.0]);
+        // a feather that does not fit twice into each side leaves the picture's mask at 0
+        assert!(outpaint_mask(6, 8, [8, 8, 8, 8], 3).iter().all(|&v| v == 0.0));
+        // thirds are rounded once, from f64, as torch stores a Python float
+        let m = outpaint_mask(20, 20, [0, 8, 0, 0], 3);
+        assert_eq!(m[20], 0.444_444_45);
+        assert_ne!(m[20], (2.0f32 / 3.0) * (2.0 / 3.0));
+        assert_eq!(m[20], ((2.0f64 / 3.0) * (2.0 / 3.0)) as f32);
+        assert_eq!(m[2 * 20], ((1.0f64 / 3.0) * (1.0 / 3.0)) as f32);
     }
 }

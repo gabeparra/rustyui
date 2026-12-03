@@ -548,7 +548,10 @@ Which ComfyUI setup that is matters. ComfyUI started with `--disable-dynamic-vra
 the weights another way, and on SDXL graphs with LoRAs its pictures differ from its own default-flag
 pictures (same composition, fine detail moved; each setup repeats itself exactly). rustyui matches the
 default, DynamicVRAM setup; against a ComfyUI run with `--disable-dynamic-vram`, expect the same
-differences ComfyUI shows between its two setups.
+differences ComfyUI shows between its two setups. ComfyUI 0.39's model compiler (its CUDA-graph
+capture, on by default) can also move ComfyUI's own output: on a cold start a graph with several
+samplers came out differently from ComfyUI than the same sampler alone (2026-12-03), and with
+`--disable-comfy-compiler` ComfyUI gave rustyui's picture in both.
 
 | Piece | How rustyui runs it |
 |---|---|

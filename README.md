@@ -275,6 +275,7 @@ the way the text encoder, the LLM adapter, every DiT block, each sampler step an
 |---|---|
 | `GetImageSize`, `ImageFromBatch`, `ResizeImagesByLongerEdge`, `PreviewAny` | core |
 | `ImageInvert`, `ImageBatch`, `EmptyImage`, `ImageCrop`, `RepeatImageBatch`, `ImageFlip`, `ImageRotate` | core; `ImageBatch` resizes its second picture to the first one's size as ComfyUI does (bilinear, centre crop) |
+| `ImageCompositeMasked`, `LatentComposite` | core, with masks, feathering and resize_source |
 | `ConditioningZeroOut` | SDXL and LTX-2.3 conditioning |
 | `PrimitiveString`, `PrimitiveStringMultiline`, `PrimitiveInt`, `PrimitiveFloat`, `PrimitiveBoolean` | core |
 | `ImageResizeKJv2`, `INTConstant`, `PathchSageAttentionKJ`, `PlaySoundKJ` (KJNodes) | `ImageResizeKJv2`: stretch, resize, crop, total_pixels. `PathchSageAttentionKJ` is accepted and disabled; `PlaySoundKJ` plays nothing yet |

@@ -16,7 +16,8 @@ All notable changes to rustyui are listed here. The format follows
   `RepeatImageBatch`, `ImageFlip`, `ImageRotate`, `ConditioningZeroOut`, `PrimitiveString`,
   `PrimitiveInt`, `PrimitiveFloat` and `PrimitiveBoolean`, each checked against ComfyUI.
 - `debug-anima`, every stage of an Anima graph against a capture from ComfyUI.
-- `CLIPTextEncodeSDXL`, `ImageScaleToTotalPixels` and `VAEEncodeForInpaint`, checked against ComfyUI.
+- `CLIPTextEncodeSDXL`, `ImageScaleToTotalPixels`, `VAEEncodeForInpaint`, `LatentComposite` and
+  `ImageCompositeMasked`, checked against ComfyUI.
 - `KSamplerAdvanced` for SDXL: start and end steps, noise off and leftover noise, as two-pass
   workflows use it.
 - LTX-2.3: `LTXVAddGuide`'s `attention_mask` and IC-LoRA parameters (`GetICLoRAParameters`, an

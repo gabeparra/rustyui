@@ -132,11 +132,11 @@ lighthouse as the dawn light slowly brightens. Gulls glide past the tower. The c
   --width 640 --height 448 --frames 153 --seed 42
 ```
 
-153 frames at 30 fps, 46 s on an RTX 4090 from the command to the MP4 with the files listed under
-[Supported models](#supported-models) (shown above at half the frame rate, 480 px wide). The DiT
-there is 42 GB in bf16, so 23 of its 48 blocks sit on the 24 GB card at a time and the 8 steps
-take 27 s of the 46. ComfyUI 0.39.0 renders the same graph to the same frames and the same H.264
-packets.
+153 frames at 30 fps, 21 s on an RTX 4090 from the command to the MP4 with the files listed under
+[Supported models](#supported-models) and the files in the page cache (shown above at half the frame
+rate, 480 px wide). The DiT there is 42 GB in bf16, so 21 of its 48 blocks stay on the 24 GB card and
+the rest stream from page-locked RAM; the 8 steps take 9.6 s of the 21. ComfyUI 0.39.0 renders the
+same graph to the same frames and the same H.264 packets.
 
 The [`examples/`](examples) folder holds ComfyUI API graphs for text to image, LoRA and a hires-fix
 pass. Change `ckpt_name` and `lora_name` to files you have.

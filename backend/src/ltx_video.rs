@@ -120,8 +120,11 @@ fn generate(o: &T2v, start: Option<(&Path, f64)>, models: &Path) -> Result<PathB
     let t0 = Instant::now();
 
     // the text: Gemma 3's 49 hidden states, projected, through the connectors
-    let g = gemma::Gemma::open(&models.join("text_encoders/gemma_3_12B_it_fp4_mixed.safetensors"))?;
-    let proj = gemma::Projection::open(&models.join("checkpoints/ltx-2.3-text-projection.safetensors"))?;
+    // the layers upload by DMA a layer ahead from page-locked RAM, as the server's do (hostcopy.rs)
+    let (gemma_file, proj_file) =
+        (models.join("text_encoders/gemma_3_12B_it_fp4_mixed.safetensors"), models.join("checkpoints/ltx-2.3-text-projection.safetensors"));
+    let g = gemma::Gemma::open(&gemma_file)?.keep_in_ram(&gemma_file, &dev);
+    let proj = gemma::Projection::open(&proj_file)?.keep_in_ram(&proj_file, &dev);
     let projected = encode_prompt(&g, &proj, &o.prompt, &dev)?;
     drop((g, proj));
     let st = unsafe { MmapedSafetensors::new(models.join("checkpoints/ltx-2.3-distilled.safetensors"))? };
@@ -159,7 +162,9 @@ fn generate(o: &T2v, start: Option<(&Path, f64)>, models: &Path) -> Result<PathB
     };
     let (xv, xa) = (ltx::noise_scaling(sigmas[0], &nv, &lv)?, ltx::noise_scaling(sigmas[0], &na, &la)?);
     let dit = ltx::Dit::load(&st, &dev)?;
-    let mut cache = ltx::BlockCache::for_tokens(f * h * w);
+    // the streamed blocks from page-locked RAM, as the server streams them
+    let ckpt = models.join("checkpoints/ltx-2.3-distilled.safetensors");
+    let mut cache = ltx::BlockCache::for_tokens(f * h * w).with_host_copy(ckpt.display().to_string());
     let tl = Instant::now();
     let resident = cache.preload(&st, &dev)?;
     dev.synchronize()?;

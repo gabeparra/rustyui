@@ -28,6 +28,7 @@ pub const UTIL_NODES: &[&str] = &[
     "LatentUpscaleBy",
     "LoadImageMask",
     "SetLatentNoiseMask",
+    "VAEEncodeForInpaint",
     "Canny",
     "DepthAnythingV2Preprocessor",
     "SAM3Segment",
@@ -263,6 +264,105 @@ impl Engine {
                 let (rgba, w, h) = read_rgba(&path)?;
                 let mask: Vec<f32> = rgba.chunks(4).map(|p| p[c] as f32 / 255.0).map(|v| if c == 3 { 1.0 - v } else { v }).collect();
                 vec![Val::Mask(Tensor::from_vec(mask, (1, h, w), &dev)?)]
+            }
+            "VAEEncodeForInpaint" => {
+                // nodes.py: the mask stretched to the picture (F.interpolate bilinear), both cut to a
+                // multiple of 8 about the middle, the masked pixels set to 0.5 ((p - 0.5) * m + 0.5,
+                // in place, f32), the picture encoded, and the mask rounded and grown by a
+                // grow_mask_by box (conv2d of ones, clamped to 1) as the latent's noise mask
+                let Val::Image(px) = self.input(inp, "pixels")? else { bail!("VAEEncodeForInpaint: pixels is not an image") };
+                let Val::Vae(path) = self.input(inp, "vae")? else { bail!("VAEEncodeForInpaint: vae is not a VAE") };
+                let Val::Mask(mask) = self.input(inp, "mask")? else { bail!("VAEEncodeForInpaint: mask is not a mask") };
+                let grow = if inp.contains_key("grow_mask_by") { self.int_arg(inp, "grow_mask_by")? } else { 6 };
+                let (b, c, ph, pw) = px.dims4()?;
+                anyhow::ensure!(c == 3, "VAEEncodeForInpaint: a picture of {c} channels");
+                let (mh, mw) = (mask.dim(mask.rank() - 2)?, mask.dim(mask.rank() - 1)?);
+                let mv: Vec<f32> = mask.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                let mb = mv.len() / (mh * mw);
+                anyhow::ensure!(mb == b || mb == 1, "VAEEncodeForInpaint: {mb} masks for {b} pictures");
+                // each mask at the picture's size (an equal size is an exact copy)
+                let mut m: Vec<f32> = Vec::with_capacity(mb * ph * pw);
+                for i in 0..mb {
+                    let one = &mv[i * mh * mw..(i + 1) * mh * mw];
+                    if (mh, mw) == (ph, pw) {
+                        m.extend_from_slice(one);
+                    } else {
+                        let rgb: Vec<f32> = one.iter().flat_map(|&v| [v, v, v]).collect();
+                        m.extend(crate::resample::resize_bilinear(&rgb, mw, mh, pw, ph).chunks(3).map(|p| p[0]));
+                    }
+                }
+                let (x, y) = (ph / 8 * 8, pw / 8 * 8);
+                let (xo, yo) = if (x, y) != (ph, pw) { ((ph % 8) / 2, (pw % 8) / 2) } else { (0, 0) };
+                // torch.round: halves to even
+                let rounded: Vec<f32> = m.iter().map(|v| v.round_ties_even()).collect();
+                let crop = |v: &[f32], n: usize, ch: usize| -> Vec<f32> {
+                    let mut out = Vec::with_capacity(n * ch * x * y);
+                    for i in 0..n * ch {
+                        for r in 0..x {
+                            let row = (i * ph + r + xo) * pw + yo;
+                            out.extend_from_slice(&v[row..row + y]);
+                        }
+                    }
+                    out
+                };
+                let rm = crop(&rounded, mb, 1);
+                // the noise mask: conv2d(mask.round(), ones(g, g), padding=ceil((g - 1) / 2)) clamped
+                // to 1, its first x rows and y columns, rounded: 1 where the box around a pixel
+                // touches the mask (the sums are whole numbers, exact in f32)
+                let noise: Vec<f32> = if grow == 0 {
+                    crop(&m, mb, 1).iter().map(|v| v.round_ties_even()).collect()
+                } else {
+                    let p = (grow - 1).div_ceil(2) as isize;
+                    let mut out = vec![0f32; mb * x * y];
+                    for i in 0..mb {
+                        let src = &rm[i * x * y..(i + 1) * x * y];
+                        // summed-area table of the cropped, rounded mask
+                        let mut sat = vec![0f64; (x + 1) * (y + 1)];
+                        for r in 0..x {
+                            let mut row = 0f64;
+                            for q in 0..y {
+                                row += src[r * y + q] as f64;
+                                sat[(r + 1) * (y + 1) + q + 1] = sat[r * (y + 1) + q + 1] + row;
+                            }
+                        }
+                        let area = |r0: isize, r1: isize, q0: isize, q1: isize| -> f64 {
+                            let (r0, r1) = (r0.clamp(0, x as isize) as usize, r1.clamp(0, x as isize) as usize);
+                            let (q0, q1) = (q0.clamp(0, y as isize) as usize, q1.clamp(0, y as isize) as usize);
+                            if r1 <= r0 || q1 <= q0 {
+                                return 0.0;
+                            }
+                            sat[r1 * (y + 1) + q1] - sat[r0 * (y + 1) + q1] - sat[r1 * (y + 1) + q0] + sat[r0 * (y + 1) + q0]
+                        };
+                        for r in 0..x {
+                            for q in 0..y {
+                                let (r0, q0) = (r as isize - p, q as isize - p);
+                                let sum = area(r0, r0 + grow as isize, q0, q0 + grow as isize);
+                                out[i * x * y + r * y + q] = (sum as f32).clamp(0.0, 1.0).round_ties_even();
+                            }
+                        }
+                    }
+                    out
+                };
+                // the picture cut and masked, channel by channel in f32
+                let pv: Vec<f32> = px.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                let mut pc = crop(&pv, b, 3);
+                for i in 0..b {
+                    let mi = if mb == 1 { 0 } else { i };
+                    for ch in 0..3 {
+                        for k in 0..x * y {
+                            let keep = 1.0f32 - rm[mi * x * y + k];
+                            let v = &mut pc[(i * 3 + ch) * x * y + k];
+                            *v -= 0.5;
+                            *v *= keep;
+                            *v += 0.5;
+                        }
+                    }
+                }
+                let img = Tensor::from_vec(pc, (b, 3, x, y), &dev)?;
+                // the clone keeps the picture's memory layout, and so does the encoder's input
+                let nhwc = self.image_nhwc(inp, "pixels")?;
+                let z = self.vae_encode(&img, nhwc, &path)?;
+                vec![Val::MaskedLatent(z, Tensor::from_vec(noise, (mb, 1, x, y), &dev)?)]
             }
             "SetLatentNoiseMask" => {
                 // the latent's noise_mask, the mask reshaped to (-1, 1, h, w)

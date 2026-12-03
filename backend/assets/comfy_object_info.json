@@ -5998,5 +5998,55 @@
   ],
   "essentials_category": null,
   "has_intermediate_output": false
+ },
+ "VAEEncodeForInpaint": {
+  "input": {
+   "required": {
+    "pixels": [
+     "IMAGE"
+    ],
+    "vae": [
+     "VAE"
+    ],
+    "mask": [
+     "MASK"
+    ],
+    "grow_mask_by": [
+     "INT",
+     {
+      "default": 6,
+      "min": 0,
+      "max": 64,
+      "step": 1
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "pixels",
+    "vae",
+    "mask",
+    "grow_mask_by"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "name": "VAEEncodeForInpaint",
+  "display_name": "VAE Encode (for Inpainting)",
+  "description": "",
+  "python_module": "nodes",
+  "category": "model/latent",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "search_aliases": []
  }
 }

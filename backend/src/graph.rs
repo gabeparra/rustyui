@@ -427,11 +427,11 @@ impl Engine {
     /// LTXVPreprocess make NHWC memory; VAEDecode, ImageUpscaleWithModel and lanczos resizes NCHW;
     /// bilinear resizes, ImageFromBatch and DetailerForEach keep their input's (each checked
     /// against ComfyUI's node, 2026-10-15). ImageBatch, RepeatImageBatch and EmptyImage make NHWC
-    /// memory (torch.cat and repeat lay their result out afresh), ImageInvert and ImageFlip keep
-    /// their input's, ImageRotate keeps it for a half turn, copies it out as NHWC for none and
-    /// leaves neither layout for a quarter turn, and a cropped picture is not dense, so its copy
-    /// on the card is NCHW (torch's own answers for those ops, 2026-12-03). Anything else counts
-    /// as NCHW.
+    /// memory (torch.cat and repeat lay their result out afresh), ImageInvert, ImageFlip and
+    /// ImageCrop keep their input's order of strides (a crop is not dense, but a convolution after
+    /// it follows that order), and ImageRotate keeps it for a half turn, copies it out as NHWC for
+    /// none and leaves an NCHW order for a quarter turn (what torch's convolutions and elementwise
+    /// ops chose after each, 2026-12-03). Anything else counts as NCHW.
     pub(super) fn image_nhwc(&self, inputs: &serde_json::Map<String, Value>, name: &str) -> Result<bool> {
         let mut link = inputs.get(name).cloned();
         for _ in 0..64 {
@@ -445,7 +445,7 @@ impl Engine {
                     return Ok(true)
                 }
                 "ImageBatch" | "RepeatImageBatch" | "EmptyImage" => return Ok(true),
-                "ImageFromBatch" | "DetailerForEach" | "ImageInvert" | "ImageFlip" => link = inp.get("image").cloned(),
+                "ImageFromBatch" | "DetailerForEach" | "ImageInvert" | "ImageFlip" | "ImageCrop" => link = inp.get("image").cloned(),
                 "ImageRotate" => match inp.get("rotation").and_then(|v| v.as_str()) {
                     Some("none") => return Ok(true),
                     Some(r) if r.starts_with("180") => link = inp.get("image").cloned(),

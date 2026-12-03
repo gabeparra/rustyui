@@ -4,6 +4,9 @@
 
 **A ComfyUI-compatible diffusion engine, written in Rust on [candle](https://github.com/huggingface/candle).**
 
+[![CI](https://github.com/gabeparra/rustyui/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gabeparra/rustyui/actions/workflows/ci.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+
 ![rustyui's node-graph editor after a render, the picture in its queue panel](docs/simple.png)
 
 </div>
@@ -759,7 +762,8 @@ download instructions for Intel MKL, Intel IPP ICV and PyAV's FFmpeg.
   time, each as its pack defines it, and a graph with a node not ported yet is refused, with the
   node's name.
 - LTX-2.3: `LTXVAddGuide` takes one picture, not a guide video; `t2v` from the command line is
-  silent.
+  silent; the fp8 DiT with LoRAs runs but does not match ComfyUI, whose own output for it changes
+  from one start to the next (see [Supported models](#supported-models); the bf16 DiT matches).
 - Exactness is checked against one reference setup (above). On other GPUs, CPUs or library
   versions the numbers can differ, as ComfyUI's own would.
 - The node graph has no undo or interrupt button, and ComfyUI subgraphs open there as red nodes.
@@ -770,6 +774,12 @@ Next:
 
 - [ ] Anima's LoRAs on the text encoder, denoise below 1 and batches
 - [ ] more of ComfyUI's core nodes and of the common node packs, each checked against ComfyUI
+      ([#12](https://github.com/gabeparra/rustyui/issues/12)), next `LatentFromBatch` and
+      `LatentBatch`, whose `batch_index` picks each latent's noise
+- [ ] LTX-2.3: the fp8 DiT with LoRAs matching a repeatable ComfyUI setup
+      ([#8](https://github.com/gabeparra/rustyui/issues/8))
+- [ ] LTX-2.3: the DiT blocks that stay on the card replayed as CUDA graphs, as ComfyUI 0.39 does,
+      for the last few percent of its sampling steps
 - [ ] where a pack makes ComfyUI faster (SageAttention and the like), the same natively, with
       ComfyUI's results
 
@@ -784,7 +794,8 @@ compared with.
 
 A new node keeps ComfyUI's class name, inputs, widget order, defaults and outputs, takes its
 definition from ComfyUI's `/object_info` (`backend/refs/object_info_ref.py`), and comes with a check
-against a capture from ComfyUI, as the scripts in [`backend/refs/`](backend/refs/README.md) do.
+against a capture from ComfyUI, as the scripts in [`backend/refs/`](backend/refs/README.md) do, or a
+graph that [`dev/check.py`](dev/check.py) renders in both engines with every value equal.
 Run `cargo test --release -p rustyui-backend`, the editor's tests
 (`cd frontend && node --experimental-strip-types --test tests/forge.test.ts`) and the node pack's
 (`python3 -m unittest discover -s comfyui-rustyui/tests`) before sending a change.

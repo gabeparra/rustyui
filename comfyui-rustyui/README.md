@@ -60,7 +60,8 @@ The saved PNGs carry the workflow, as ComfyUI's do, so a picture dropped on Comf
   [Supported nodes](https://github.com/gabeparra/rustyui#supported-nodes) (SDXL, LTX-2.3 and a set
   of custom-node ports). A workflow with any other node is refused before it starts, and the
   error names the node: turn the switch off to run that workflow in ComfyUI.
-- Preview nodes (PreviewImage and the like) are not ported; use SaveImage or SaveVideo.
+- PreviewImage runs in rustyui, and its pictures show on the node from ComfyUI's temp folder, as
+  ComfyUI's own previews do. Other preview nodes are not ported; use SaveImage or SaveVideo.
 - The whole workflow runs in one place. Mixing ComfyUI nodes and rustyui nodes in one run is not
   possible: the two programs do not share tensors.
 - "Queue selected output nodes" runs every output node of the workflow.

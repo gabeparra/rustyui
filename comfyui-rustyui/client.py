@@ -152,8 +152,18 @@ def place(data, item, output_dir, temp_dir):
 
     When rustyui writes into this ComfyUI's output folder (the usual setup), the file is already
     there and is left as it is. Otherwise it is written there under the same name, unless another
-    file has that name, in which case it goes to the temp folder."""
+    file has that name, in which case it goes to the temp folder. A preview (PreviewImage, type
+    "temp") always goes to the temp folder, under rustyui/, as ComfyUI keeps its own previews."""
     sub = item.get("subfolder", "")
+    if item.get("type") == "temp":
+        sub = os.path.join("rustyui", sub) if sub else "rustyui"
+        target = _inside(temp_dir, sub, item["filename"])
+        if target is None:
+            raise RustyError(f"rustyui-backend named a file outside its folder: {sub!r} / {item['filename']!r}")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as f:
+            f.write(data)
+        return {"filename": item["filename"], "subfolder": sub, "type": "temp"}
     target = _inside(output_dir, sub, item["filename"])
     if target is None:
         raise RustyError(f"rustyui-backend named a file outside its folder: {sub!r} / {item['filename']!r}")

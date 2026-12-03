@@ -113,6 +113,16 @@ class ClientTest(unittest.TestCase):
         with open(os.path.join(self.out, "a.png"), "rb") as f:
             self.assertEqual(f.read(), b"someone else's")
 
+    def test_a_preview_goes_to_the_temp_folder(self):
+        item = {"filename": "ComfyUI_temp_abcde_00001_.png", "subfolder": "", "type": "temp"}
+        shown = client.place(PNG, item, self.out, self.tmp)
+        self.assertEqual(shown, {"filename": item["filename"], "subfolder": "rustyui", "type": "temp"})
+        with open(os.path.join(self.tmp, "rustyui", item["filename"]), "rb") as f:
+            self.assertEqual(f.read(), PNG)
+        self.assertFalse(os.path.exists(self.out))
+        client.fetch(self.url, item)
+        self.assertEqual(self.srv.state["views"][-1]["type"], ["temp"])
+
     def test_names_that_leave_the_folder_are_refused(self):
         for sub, name in [("..", "a.png"), ("/etc", "a.png"), ("a/../..", "x.png"), ("", "../a.png"), ("", "")]:
             with self.assertRaises(client.RustyError, msg=(sub, name)):

@@ -26,6 +26,11 @@ impl LtxCond {
         &self.projected
     }
 
+    /// ConditioningZeroOut: zeros in place of the text, everything else as it was
+    pub(super) fn zeroed(&self) -> Result<Self> {
+        Ok(Self { projected: self.projected.zeros_like()?, frame_rate: self.frame_rate, guides: self.guides.clone() })
+    }
+
     /// conditioning_set_values: the same prompt with other guides
     fn with_guides(&self, guides: Vec<ltx::Guide>) -> Self {
         Self { projected: self.projected.clone(), frame_rate: self.frame_rate, guides }

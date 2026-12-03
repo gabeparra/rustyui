@@ -380,10 +380,11 @@ fn run_jobs(srv: &Arc<Server>) -> (String, Instant) {
         crate::progress::start(&job.id, job.client());
         let t = Instant::now();
         let out_dir = srv.out.clone();
+        let temp_dir = srv.models.parent().unwrap_or(&srv.models).join("temp");
         // each output node's files go out as it finishes, as ComfyUI's executed messages do
         let each = |node: &str, files: &[PathBuf]| {
             if !files.is_empty() {
-                crate::progress::executed(node, &output_of(files, &out_dir));
+                crate::progress::executed(node, &output_of(files, &out_dir, &temp_dir));
             }
         };
         let result = (|| {
@@ -401,8 +402,9 @@ fn run_jobs(srv: &Arc<Server>) -> (String, Instant) {
             Ok(files) => {
                 let mut ui_outputs = vec![];
                 for (node, paths) in files.iter().filter(|(_, p)| !p.is_empty()) {
-                    let output = output_of(paths, &srv.out);
-                    for img in output["images"].as_array().into_iter().flatten() {
+                    let output = output_of(paths, &srv.out, &temp_dir);
+                    // rustyui's own history lists what was saved, not the previews
+                    for img in output["images"].as_array().into_iter().flatten().filter(|i| i["type"] == "output") {
                         ui_outputs.push(json!({"node": node, "filename": img["filename"], "subfolder": img["subfolder"]}));
                     }
                     meta.insert(node.clone(), json!({"node_id": node, "display_node": node, "parent_node": null, "real_node_id": node}));
@@ -459,12 +461,14 @@ fn record(s: &mut State, job: &Job, outputs: Value, meta: Value, success: bool, 
 
 /// An output node's files as ComfyUI's history and executed messages list them; a video goes
 /// under "images" too, flagged as ComfyUI's SaveVideo flags it
-fn output_of(files: &[PathBuf], out: &Path) -> Value {
+fn output_of(files: &[PathBuf], out: &Path, temp: &Path) -> Value {
     let images: Vec<Value> = files
         .iter()
         .map(|p| {
-            let sub = p.parent().and_then(|d| d.strip_prefix(out).ok()).map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
-            json!({"filename": p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), "subfolder": sub, "type": "output"})
+            // a PreviewImage's pictures are in the temp folder, and say so
+            let (ty, base) = if p.starts_with(out) || !p.starts_with(temp) { ("output", out) } else { ("temp", temp) };
+            let sub = p.parent().and_then(|d| d.strip_prefix(base).ok()).map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+            json!({"filename": p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), "subfolder": sub, "type": ty})
         })
         .collect();
     if files.iter().any(|p| p.extension().is_some_and(|e| e == "mp4")) {
@@ -510,6 +514,7 @@ fn files_of(outputs: &serde_json::Map<String, Value>, out: &Path) -> Vec<PathBuf
     outputs
         .values()
         .flat_map(|o| o["images"].as_array().cloned().unwrap_or_default())
+        .filter(|i| i["type"] == "output")
         .filter_map(|i| Some(out.join(i["subfolder"].as_str()?).join(i["filename"].as_str()?)))
         .collect()
 }
@@ -843,6 +848,7 @@ fn object_info(models: &Path, node: Option<&str>, prefix: &str, no_video: bool) 
         .chain(graph::COND_NODES.iter())
         .chain(graph::IMPACT_NODES.iter())
         .chain(graph::TAC_NODES.iter())
+        .chain(graph::IMAGE_NODES.iter())
         .chain(graph::ANIMA_NODES.iter())
     {
         if node.is_none_or(|want| want == *class) {

@@ -29,6 +29,9 @@ pub use util_nodes::UTIL_NODES;
 #[path = "graph_cond.rs"]
 mod cond_nodes;
 pub use cond_nodes::COND_NODES;
+#[path = "graph_image.rs"]
+mod image_nodes;
+pub use image_nodes::IMAGE_NODES;
 #[path = "graph_impact.rs"]
 mod impact_nodes;
 pub use impact_nodes::IMPACT_NODES;
@@ -421,7 +424,12 @@ impl Engine {
     /// VFI's encoder runs channels-last on the first). LoadImage, ResizeImagesByLongerEdge and
     /// LTXVPreprocess make NHWC memory; VAEDecode, ImageUpscaleWithModel and lanczos resizes NCHW;
     /// bilinear resizes, ImageFromBatch and DetailerForEach keep their input's (each checked
-    /// against ComfyUI's node, 2026-10-15). Anything else counts as NCHW.
+    /// against ComfyUI's node, 2026-10-15). ImageBatch, RepeatImageBatch and EmptyImage make NHWC
+    /// memory (torch.cat and repeat lay their result out afresh), ImageInvert and ImageFlip keep
+    /// their input's, ImageRotate keeps it for a half turn, copies it out as NHWC for none and
+    /// leaves neither layout for a quarter turn, and a cropped picture is not dense, so its copy
+    /// on the card is NCHW (torch's own answers for those ops, 2026-12-03). Anything else counts
+    /// as NCHW.
     pub(super) fn image_nhwc(&self, inputs: &serde_json::Map<String, Value>, name: &str) -> Result<bool> {
         let mut link = inputs.get(name).cloned();
         for _ in 0..64 {
@@ -434,7 +442,13 @@ impl Engine {
                 "LoadImage" | "ResizeImagesByLongerEdge" | "LTXVPreprocess" | "DepthAnythingV2Preprocessor" | "SAM3Segment" => {
                     return Ok(true)
                 }
-                "ImageFromBatch" | "DetailerForEach" => link = inp.get("image").cloned(),
+                "ImageBatch" | "RepeatImageBatch" | "EmptyImage" => return Ok(true),
+                "ImageFromBatch" | "DetailerForEach" | "ImageInvert" | "ImageFlip" => link = inp.get("image").cloned(),
+                "ImageRotate" => match inp.get("rotation").and_then(|v| v.as_str()) {
+                    Some("none") => return Ok(true),
+                    Some(r) if r.starts_with("180") => link = inp.get("image").cloned(),
+                    _ => return Ok(false),
+                },
                 "ImageScale" | "ImageScaleBy" | "ImageResizeKJv2" => {
                     if inp.get("upscale_method").and_then(|v| v.as_str()) != Some("bilinear") {
                         return Ok(false);
@@ -872,7 +886,10 @@ impl Engine {
                             Some(out) => out,
                             None => match self.tac_node(other, inp)? {
                                 Some(out) => out,
-                                None => bail!("node type {other} (node {id}) is not implemented yet"),
+                                None => match self.image_node(other, inp)? {
+                                    Some(out) => out,
+                                    None => bail!("node type {other} (node {id}) is not implemented yet"),
+                                },
                             },
                         },
                     },
@@ -1951,7 +1968,7 @@ fn val_bytes(v: &Val) -> usize {
 }
 
 /// The nodes a graph is run for: what they need is evaluated, nothing else
-pub const OUTPUT_NODES: &[&str] = &["SaveImage", "SaveVideo", "PlaySoundKJ", "PreviewAny"];
+pub const OUTPUT_NODES: &[&str] = &["SaveImage", "SaveVideo", "PlaySoundKJ", "PreviewAny", "PreviewImage"];
 
 /// Node types this engine runs besides LTX_NODES; a graph with any other is refused before it starts.
 pub const NODES: &[&str] = &[
@@ -1984,6 +2001,7 @@ pub fn unsupported(graph: &Value) -> Vec<String> {
                         && !COND_NODES.contains(c)
                         && !IMPACT_NODES.contains(c)
                         && !TAC_NODES.contains(c)
+                        && !IMAGE_NODES.contains(c)
                         && !ANIMA_NODES.contains(c)
                 })
                 .map(str::to_string)

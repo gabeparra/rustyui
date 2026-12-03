@@ -215,7 +215,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `LoadImage`, `LoadImageMask`, `SetLatentNoiseMask` | img2img and inpainting |
 | `UpscaleModelLoader`, `ImageUpscaleWithModel` | tiled 512 px with 32 px of overlap, as `comfy.utils.tiled_scale` |
 | `ImageScale`, `ImageScaleBy` | `lanczos`, `bilinear` |
-| `SaveImage` | ComfyUI's file naming and PNG text chunks |
+| `SaveImage`, `PreviewImage` | ComfyUI's file naming and PNG text chunks; a preview goes to `temp/` beside the models folder, as ComfyUI keeps it |
 
 **Masks, regions and hooks (SDXL)**
 
@@ -268,7 +268,10 @@ on the text encoder, denoise below 1, batches.
 
 | Node | Notes |
 |---|---|
-| `GetImageSize`, `ImageFromBatch`, `ResizeImagesByLongerEdge`, `PrimitiveStringMultiline`, `PreviewAny` | core |
+| `GetImageSize`, `ImageFromBatch`, `ResizeImagesByLongerEdge`, `PreviewAny` | core |
+| `ImageInvert`, `ImageBatch`, `EmptyImage`, `ImageCrop`, `RepeatImageBatch`, `ImageFlip`, `ImageRotate` | core; `ImageBatch` resizes its second picture to the first one's size as ComfyUI does (bilinear, centre crop) |
+| `ConditioningZeroOut` | SDXL and LTX-2.3 conditioning |
+| `PrimitiveString`, `PrimitiveStringMultiline`, `PrimitiveInt`, `PrimitiveFloat`, `PrimitiveBoolean` | core |
 | `ImageResizeKJv2`, `INTConstant`, `PathchSageAttentionKJ`, `PlaySoundKJ` (KJNodes) | `ImageResizeKJv2`: stretch, resize, crop, total_pixels. `PathchSageAttentionKJ` is accepted and disabled; `PlaySoundKJ` plays nothing yet |
 | `RIFE VFI` (ComfyUI-Frame-Interpolation) | rife47 and rife49, float32, batch_size 1; checkpoints in `custom_nodes/ComfyUI-Frame-Interpolation/ckpts/rife/` beside the models folder |
 

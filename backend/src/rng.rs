@@ -131,6 +131,26 @@ mod py_tests {
             assert_eq!(x, want, "seed {seed}, {n} items");
         }
     }
+
+    #[test]
+    fn prepare_noise_like_comfyui() {
+        // comfy.sample.prepare_noise(torch.zeros(3, 1, 4, 5), 7, [1, 0, 1]) under torch 2.11: two
+        // draws of 20 values (not a multiple of 16, so the second is not values 20..40 of one
+        // 40-value draw), the first latent and the third taking the second draw
+        let want: [u32; 40] = [
+            0x3f7504a6, 0xbf297027, 0xbf54156f, 0xbf1b0ddd, 0xbec3a4b3, 0xbf955cc9, 0x3eba269d, 0xbea19bb6, 0xbf083652, 0x3e99291f,
+            0xbfb5d120, 0xbe2760b7, 0x3f30abfe, 0xbe13b960, 0x3fce578c, 0x3fc89783, 0xbf7057c3, 0xbf9e54fd, 0xbd802356, 0x3ee62619,
+            0xbf51f456, 0x3eca902b, 0x3f661ede, 0xbfb1b738, 0x3e4b352e, 0x3f4835ea, 0x3f85017b, 0xbf397989, 0xbf595213, 0xbf9bc458,
+            0xbda5eea5, 0x3fae4525, 0xc003ef41, 0x3f2c91dd, 0xbfa96365, 0xbfae0ce9, 0xbf5de028, 0xbf1062be, 0xc0039d15, 0xbeb6a456,
+        ];
+        let got: Vec<u32> = super::prepare_noise(7, 20, 3, Some(&[1, 0, 1])).unwrap().iter().map(|v| v.to_bits()).collect();
+        assert_eq!(&got[..20], &want[..20]);
+        assert_eq!(&got[20..40], &want[20..40]);
+        assert_eq!(&got[40..], &want[..20]);
+        // without a batch_index, one draw of the whole batch
+        assert_eq!(super::prepare_noise(7, 20, 3, None).unwrap(), super::torch_randn_cpu(7, 60));
+        assert!(super::prepare_noise(7, 20, 2, Some(&[0])).is_err());
+    }
 }
 
 // torch 2.11's CPU randn on an AVX2 or AVX-512 machine (both boxes, and ComfyUI's container)
@@ -263,6 +283,28 @@ fn normal_fill_16(data: &mut [f32]) {
 /// `torch.randn(n, generator=torch.manual_seed(seed))` on the CPU, float32.
 pub fn torch_randn_cpu(seed: u64, n: usize) -> Vec<f32> {
     TorchCpuGenerator::new(seed).randn(n)
+}
+
+/// ComfyUI's prepare_noise (comfy/sample.py) for `batch` latents of `per_latent` values each:
+/// without a batch_index one draw of the whole batch; with one, a draw of a single latent for
+/// every index from 0 to the largest, in order from the one generator, and each latent of the
+/// batch takes its index's draw (an index listed twice gives the same noise twice).
+pub fn prepare_noise(seed: u64, per_latent: usize, batch: usize, index: Option<&[i64]>) -> anyhow::Result<Vec<f32>> {
+    let Some(index) = index else {
+        return Ok(torch_randn_cpu(seed, batch * per_latent));
+    };
+    anyhow::ensure!(index.len() == batch, "a batch_index of {} entries for a batch of {batch} latents", index.len());
+    anyhow::ensure!(index.iter().all(|&i| i >= 0), "a negative batch_index {index:?}");
+    let last = index.iter().copied().max().unwrap_or(0) as usize;
+    let mut g = TorchCpuGenerator::new(seed);
+    let mut draws: Vec<Option<Vec<f32>>> = vec![None; last + 1];
+    for (i, d) in draws.iter_mut().enumerate() {
+        let n = g.randn(per_latent);
+        if index.contains(&(i as i64)) {
+            *d = Some(n);
+        }
+    }
+    Ok(index.iter().flat_map(|&i| draws[i as usize].clone().unwrap_or_default()).collect())
 }
 
 /// torch's CPU generator after `torch.manual_seed(seed)`: successive `torch.randn` calls draw

@@ -6860,5 +6860,227 @@
    "duplicate latent",
    "clone latent"
   ]
+ },
+ "LatentFromBatch": {
+  "input": {
+   "required": {
+    "samples": [
+     "LATENT"
+    ],
+    "batch_index": [
+     "INT",
+     {
+      "default": 0,
+      "min": -16384,
+      "max": 16384
+     }
+    ],
+    "length": [
+     "INT",
+     {
+      "default": 1,
+      "min": 1,
+      "max": 64
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples",
+    "batch_index",
+    "length"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "name": "LatentFromBatch",
+  "display_name": "Get Latent From Batch",
+  "description": "",
+  "python_module": "nodes",
+  "category": "model/latent/batch",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "search_aliases": [
+   "select from batch",
+   "pick latent",
+   "batch subset"
+  ]
+ },
+ "LatentBatch": {
+  "input": {
+   "required": {
+    "samples1": [
+     "LATENT",
+     {}
+    ],
+    "samples2": [
+     "LATENT",
+     {}
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples1",
+    "samples2"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "output_tooltips": [
+   null
+  ],
+  "output_matchtypes": null,
+  "name": "LatentBatch",
+  "display_name": "Batch Latents (DEPRECATED)",
+  "description": "",
+  "python_module": "comfy_extras.nodes_latent",
+  "category": "model/latent/batch",
+  "output_node": false,
+  "deprecated": true,
+  "experimental": false,
+  "dev_only": false,
+  "api_node": false,
+  "price_badge": null,
+  "search_aliases": [
+   "combine latents",
+   "merge latents",
+   "join latents"
+  ],
+  "essentials_category": null,
+  "has_intermediate_output": false
+ },
+ "BatchLatentsNode": {
+  "input": {
+   "required": {
+    "latents": [
+     "COMFY_AUTOGROW_V3",
+     {
+      "template": {
+       "input": {
+        "required": {
+         "latent": [
+          "LATENT",
+          {}
+         ]
+        }
+       },
+       "prefix": "latent",
+       "min": 1,
+       "max": 50
+      }
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "latents"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "output_tooltips": [
+   null
+  ],
+  "output_matchtypes": null,
+  "name": "BatchLatentsNode",
+  "display_name": "Batch Latents",
+  "description": "",
+  "python_module": "comfy_extras.nodes_post_processing",
+  "category": "model/latent/batch",
+  "output_node": false,
+  "deprecated": false,
+  "experimental": false,
+  "dev_only": false,
+  "api_node": false,
+  "price_badge": null,
+  "search_aliases": [
+   "combine latents",
+   "stack latents",
+   "merge latents"
+  ],
+  "essentials_category": null,
+  "has_intermediate_output": false
+ },
+ "LatentBatchSeedBehavior": {
+  "input": {
+   "required": {
+    "samples": [
+     "LATENT",
+     {}
+    ],
+    "seed_behavior": [
+     "COMBO",
+     {
+      "default": "fixed",
+      "multiselect": false,
+      "options": [
+       "random",
+       "fixed"
+      ]
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples",
+    "seed_behavior"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "output_tooltips": [
+   null
+  ],
+  "output_matchtypes": null,
+  "name": "LatentBatchSeedBehavior",
+  "display_name": null,
+  "description": "",
+  "python_module": "comfy_extras.nodes_latent",
+  "category": "model/latent/advanced",
+  "output_node": false,
+  "deprecated": false,
+  "experimental": false,
+  "dev_only": false,
+  "api_node": false,
+  "price_badge": null,
+  "search_aliases": null,
+  "essentials_category": null,
+  "has_intermediate_output": false
  }
 }

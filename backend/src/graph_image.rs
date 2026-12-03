@@ -37,6 +37,10 @@ pub const IMAGE_NODES: &[&str] = &[
     "LatentSubtract",
     "LatentMultiply",
     "RepeatLatentBatch",
+    "LatentFromBatch",
+    "LatentBatch",
+    "BatchLatentsNode",
+    "LatentBatchSeedBehavior",
 ];
 
 /// rot90 over the last two dimensions of an (n, c, h, w) value, from the width axis towards the
@@ -136,14 +140,10 @@ impl Engine {
 
     /// An SDXL LATENT input: its samples and its noise mask, which the latent nodes here hand on
     /// unchanged, as ComfyUI's samples.copy() keeps it
-    fn sdxl_latent(&mut self, inp: &serde_json::Map<String, Value>, name: &str, class: &str) -> Result<(Tensor, Option<Tensor>)> {
-        let (z, m) = match self.input(inp, name)? {
-            Val::Latent(z) => (z, None),
-            Val::MaskedLatent(z, m) => (z, Some(m)),
-            _ => bail!("{class}: {name} is not an SDXL latent"),
-        };
-        anyhow::ensure!(z.rank() == 4, "{class}: a latent of shape {:?} is not implemented yet", z.dims());
-        Ok((z, m))
+    fn sdxl_latent(&mut self, inp: &serde_json::Map<String, Value>, name: &str, class: &str) -> Result<Latent> {
+        let Val::Latent(l) = self.input(inp, name)? else { bail!("{class}: {name} is not an SDXL latent") };
+        anyhow::ensure!(l.z.rank() == 4, "{class}: a latent of shape {:?} is not implemented yet", l.z.dims());
+        Ok(l)
     }
 
     /// The nodes of this file, or None for another class
@@ -257,15 +257,11 @@ impl Engine {
                 // at its edges; with a feather, blended through a mask whose edge rows and columns
                 // (those not on samples_to's border) are scaled step by step, all in f32 as on
                 // ComfyUI's CPU latents: from * mask + to * (1 - mask), each product rounded
-                let (to, to_mask) = match self.input(inp, "samples_to")? {
-                    Val::Latent(z) => (z, None),
-                    Val::MaskedLatent(z, m) => (z, Some(m)),
-                    _ => bail!("LatentComposite: samples_to is not an SDXL latent"),
+                let Val::Latent(to_l) = self.input(inp, "samples_to")? else { bail!("LatentComposite: samples_to is not an SDXL latent") };
+                let Val::Latent(from) = self.input(inp, "samples_from")? else {
+                    bail!("LatentComposite: samples_from is not an SDXL latent")
                 };
-                let from = match self.input(inp, "samples_from")? {
-                    Val::Latent(z) | Val::MaskedLatent(z, _) => z,
-                    _ => bail!("LatentComposite: samples_from is not an SDXL latent"),
-                };
+                let (to, from) = (to_l.z.clone(), from.z);
                 let (x, y, feather) = (self.int_arg(inp, "x")? / 8, self.int_arg(inp, "y")? / 8, self.int_arg(inp, "feather")? / 8);
                 let (b, c, th, tw) = to.dims4()?;
                 let (fb, fc, fh, fw) = from.dims4()?;
@@ -310,11 +306,8 @@ impl Engine {
                         }
                     }
                 }
-                let out = Tensor::from_vec(s, (b, c, th, tw), &dev)?;
-                vec![match to_mask {
-                    Some(m) => Val::MaskedLatent(out, m),
-                    None => Val::Latent(out),
-                }]
+                // samples_to.copy(): its noise mask and batch_index go on
+                vec![Val::Latent(to_l.with(Tensor::from_vec(s, (b, c, th, tw), &dev)?))]
             }
             "ImageCompositeMasked" => {
                 // comfy_extras/nodes_mask.py composite() with multiplier 1: the source (stretched
@@ -402,7 +395,8 @@ impl Engine {
                 vec![Val::Image(Tensor::from_vec(out, (n, c, nh, nw), &dev)?), Val::Mask(Tensor::from_vec(mask, (1, nh, nw), &dev)?)]
             }
             "LatentFlip" | "LatentRotate" | "LatentCrop" | "LatentMultiply" => {
-                let (z, mask) = self.sdxl_latent(inp, "samples", class)?;
+                let l = self.sdxl_latent(inp, "samples", class)?;
+                let z = l.z.clone();
                 let out = match class {
                     // torch.flip over the rows ("x-axis: vertically") or the columns
                     "LatentFlip" => {
@@ -432,27 +426,105 @@ impl Engine {
                         zip_f32(&z, &z, &dev, |a, _| a * k)?
                     }
                 };
-                let out = out.contiguous()?;
-                vec![match mask {
-                    Some(m) => Val::MaskedLatent(out, m),
-                    None => Val::Latent(out),
-                }]
+                vec![Val::Latent(l.with(out.contiguous()?))]
             }
             "RepeatLatentBatch" => {
-                // nodes.py: the samples repeated `amount` times along the batch; a noise mask of one
-                // picture stays as it is (the sampler repeats it to the batch). rustyui's latents
-                // carry no batch_index (only LatentFromBatch and LatentBatch set one), so there is
-                // none to extend
-                let (z, mask) = self.sdxl_latent(inp, "samples", class)?;
+                // nodes.py: samples.copy() with the samples repeated `amount` times along the batch;
+                // a noise mask of more than one picture is repeated the same way (one picture's
+                // stays, and the sampler repeats it to the batch), and a batch_index is extended by
+                // its span for each copy, so every copy draws noise of its own
+                let l = self.sdxl_latent(inp, "samples", class)?;
                 let amount = self.int_arg(inp, "amount")?.max(1);
-                if let Some(m) = &mask {
-                    anyhow::ensure!(m.dim(0)? == 1, "RepeatLatentBatch: a noise mask of {} pictures is not implemented yet", m.dim(0)?);
+                let mut out = l.with(l.z.repeat((amount, 1, 1, 1))?);
+                if let Some(m) = l.mask.as_ref().filter(|m| m.dim(0).is_ok_and(|b| b > 1)) {
+                    out.mask = Some(m.repeat((amount, 1, 1, 1))?);
                 }
-                let out = z.repeat((amount, 1, 1, 1))?;
-                vec![match mask {
-                    Some(m) => Val::MaskedLatent(out, m),
-                    None => Val::Latent(out),
-                }]
+                if let Some(ix) = &l.index {
+                    let span = ix.iter().max().unwrap_or(&0) - ix.iter().min().unwrap_or(&0) + 1;
+                    out.index = Some(Rc::new((0..amount as i64).flat_map(|i| ix.iter().map(move |x| x + i * span)).collect()));
+                }
+                vec![Val::Latent(out)]
+            }
+            "LatentFromBatch" => {
+                // nodes.py: samples.copy() cut to `length` latents from batch_index (counted from
+                // the end when negative, held inside the batch); a noise mask of more than one
+                // picture repeated to the batch and cut the same way; and the batch_index those
+                // latents had, or their places in the batch, so each keeps the noise it had there
+                let l = self.sdxl_latent(inp, "samples", class)?;
+                let n = l.z.dim(0)? as i64;
+                let at = self.arg(inp, "batch_index")?.as_i64().context("LatentFromBatch: batch_index is not a whole number")?;
+                let at = (if at < 0 { at + n } else { at }).min(n - 1).max(0) as usize;
+                let len = self.int_arg(inp, "length")?.min(n as usize - at);
+                let mut out = l.with(l.z.narrow(0, at, len)?.contiguous()?);
+                if let Some(m) = &l.mask {
+                    let mb = m.dim(0)?;
+                    if mb > 1 {
+                        let rows: Vec<u32> = (at..at + len).map(|i| (i % mb) as u32).collect();
+                        out.mask = Some(m.index_select(&Tensor::new(rows.as_slice(), m.device())?, 0)?);
+                    }
+                }
+                out.index = Some(Rc::new(match &l.index {
+                    Some(ix) => ix.iter().skip(at).take(len).copied().collect(),
+                    None => (at..at + len).map(|i| i as i64).collect(),
+                }));
+                vec![Val::Latent(out)]
+            }
+            "LatentBatch" | "BatchLatentsNode" => {
+                // LatentBatch (comfy_extras/nodes_latent.py, deprecated) and Batch Latents, which
+                // replaced it (nodes_post_processing.py batch_latents, its inputs latents.latent0,
+                // latents.latent1, ...): the first latent's dict with every latent's samples one
+                // after another, each brought to the first's size by a bilinear common_upscale with
+                // a centre crop (reshape_latent_to), and a batch_index made of each one's own
+                // batch_index or its places in its own batch, so every latent keeps its noise
+                let names: Vec<String> = if class == "LatentBatch" {
+                    vec!["samples1".into(), "samples2".into()]
+                } else {
+                    let mut k: Vec<(usize, String)> = inp
+                        .keys()
+                        .filter_map(|k| k.strip_prefix("latents.latent").and_then(|i| i.parse().ok()).map(|i| (i, k.clone())))
+                        .collect();
+                    k.sort();
+                    k.into_iter().map(|(_, k)| k).collect()
+                };
+                anyhow::ensure!(!names.is_empty(), "{class}: no latents");
+                let mut parts = vec![];
+                for name in &names {
+                    parts.push(self.sdxl_latent(inp, name, class)?);
+                }
+                let (_, c, h, w) = parts[0].z.dims4()?;
+                let (mut zs, mut index) = (vec![], vec![]);
+                for p in &parts {
+                    let (b, pc, ph, pw) = p.z.dims4()?;
+                    anyhow::ensure!(pc == c, "{class}: latents of {c} and {pc} channels");
+                    zs.push(if (ph, pw) == (h, w) {
+                        p.z.clone()
+                    } else {
+                        super::util_nodes::latent_upscale(&p.z, w, h, "bilinear", "center")?
+                    });
+                    match &p.index {
+                        Some(ix) => index.extend(ix.iter().copied()),
+                        None => index.extend(0..b as i64),
+                    }
+                }
+                let mut out = parts[0].with(Tensor::cat(&zs.iter().collect::<Vec<_>>(), 0)?);
+                out.index = Some(Rc::new(index));
+                vec![Val::Latent(out)]
+            }
+            "LatentBatchSeedBehavior" => {
+                // comfy_extras/nodes_latent.py: "random" drops the batch_index (one draw for the
+                // whole batch again), "fixed" gives every latent the noise of the first one's index
+                // (0 without a batch_index: the seed's first draw)
+                let l = self.sdxl_latent(inp, "samples", class)?;
+                let mut out = l.clone();
+                match self.text_arg(inp, "seed_behavior")?.as_str() {
+                    "random" => out.index = None,
+                    "fixed" => {
+                        let first = l.index.as_ref().and_then(|ix| ix.first().copied()).unwrap_or(0);
+                        out.index = Some(Rc::new(vec![first; l.z.dim(0)?]));
+                    }
+                    other => bail!("LatentBatchSeedBehavior: seed_behavior {other:?}"),
+                }
+                vec![Val::Latent(out)]
             }
             "LatentBlend" | "LatentAdd" | "LatentSubtract" => {
                 // samples1's dict with new samples: LatentBlend (nodes.py, its one "normal" mode)
@@ -461,8 +533,8 @@ impl Engine {
                 // is first brought to s1's by common_upscale with a centre crop on the CPU, bicubic
                 // for LatentBlend and bilinear for the other two (reshape_latent_to), which then
                 // repeat it to s1's batch (repeat_to_batch_size)
-                let (a, mask) = self.sdxl_latent(inp, "samples1", class)?;
-                let (b, _) = self.sdxl_latent(inp, "samples2", class)?;
+                let l1 = self.sdxl_latent(inp, "samples1", class)?;
+                let (a, b) = (l1.z.clone(), self.sdxl_latent(inp, "samples2", class)?.z);
                 let (na, ca, ha, wa) = a.dims4()?;
                 let (nb, cb, hb, wb) = b.dims4()?;
                 anyhow::ensure!(
@@ -492,10 +564,7 @@ impl Engine {
                     "LatentAdd" => zip_f32(&a, &b, &dev, |x, y| x + y)?,
                     _ => zip_f32(&a, &b, &dev, |x, y| x - y)?,
                 };
-                vec![match mask {
-                    Some(m) => Val::MaskedLatent(out, m),
-                    None => Val::Latent(out),
-                }]
+                vec![Val::Latent(l1.with(out))]
             }
             "PrimitiveString" => vec![Val::Str(self.text_arg(inp, "value")?)],
             "PrimitiveInt" => vec![Val::Int(self.arg(inp, "value")?.as_i64().context("PrimitiveInt: value is not a whole number")?)],

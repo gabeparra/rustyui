@@ -253,6 +253,7 @@ impl Engine {
                 pos,
                 neg,
                 mask: noise_mask.as_ref().map(|m| (m, true)),
+                noise_index: None,
                 range: StepRange::default(),
             };
             let (_, x0) = self.sample_sdxl(&spec, &latent)?;

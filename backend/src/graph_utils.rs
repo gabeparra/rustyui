@@ -201,16 +201,11 @@ impl Engine {
             "LatentUpscale" => {
                 // nodes.py: a 0 side follows the other's aspect (at least 64), both at least 64,
                 // then common_upscale to width // 8 x height // 8
-                // the noise mask stays as it is (the sampler stretches it to the new size)
-                let (z, mask) = match self.input(inp, "samples")? {
-                    Val::Latent(z) => (z, None),
-                    Val::MaskedLatent(z, m) => (z, Some(m)),
-                    _ => bail!("LatentUpscale: samples is not an SDXL latent"),
-                };
-                let wrap = |z: Tensor| match &mask {
-                    Some(m) => Val::MaskedLatent(z, m.clone()),
-                    None => Val::Latent(z),
-                };
+                // samples.copy(): the noise mask stays as it is (the sampler stretches it to the new
+                // size), and so does the batch_index
+                let Val::Latent(l) = self.input(inp, "samples")? else { bail!("LatentUpscale: samples is not an SDXL latent") };
+                let z = l.z.clone();
+                let wrap = |z: Tensor| Val::Latent(l.with(z));
                 let (method, crop) = (self.text_arg(inp, "upscale_method")?, self.text_arg(inp, "crop")?);
                 let (mut w, mut h) = (self.int_arg(inp, "width")?, self.int_arg(inp, "height")?);
                 if w == 0 && h == 0 {
@@ -231,19 +226,12 @@ impl Engine {
             }
             "LatentUpscaleBy" => {
                 // nodes.py: each side round(side * scale_by), common_upscale without a crop
-                let (z, mask) = match self.input(inp, "samples")? {
-                    Val::Latent(z) => (z, None),
-                    Val::MaskedLatent(z, m) => (z, Some(m)),
-                    _ => bail!("LatentUpscaleBy: samples is not an SDXL latent"),
-                };
+                let Val::Latent(l) = self.input(inp, "samples")? else { bail!("LatentUpscaleBy: samples is not an SDXL latent") };
                 let method = self.text_arg(inp, "upscale_method")?;
                 let by = self.float_arg(inp, "scale_by")?;
-                let (zh, zw) = (z.dim(2)?, z.dim(3)?);
-                let up = latent_upscale(&z, py_round(zw as f64 * by), py_round(zh as f64 * by), &method, "disabled")?;
-                vec![match mask {
-                    Some(m) => Val::MaskedLatent(up, m),
-                    None => Val::Latent(up),
-                }]
+                let (zh, zw) = (l.z.dim(2)?, l.z.dim(3)?);
+                let up = latent_upscale(&l.z, py_round(zw as f64 * by), py_round(zh as f64 * by), &method, "disabled")?;
+                vec![Val::Latent(l.with(up))]
             }
             "LoadImageMask" => {
                 // nodes.py: the picture as RGBA (Pillow's convert: grey into R, G and B, alpha 255
@@ -368,17 +356,15 @@ impl Engine {
                 // the clone keeps the picture's memory layout, and so does the encoder's input
                 let nhwc = self.image_nhwc(inp, "pixels")?;
                 let z = self.vae_encode(&img, nhwc, &path)?;
-                vec![Val::MaskedLatent(z, Tensor::from_vec(noise, (mb, 1, x, y), &dev)?)]
+                // a new dict {"samples", "noise_mask"}: no batch_index
+                vec![Val::Latent(Latent { z, mask: Some(Tensor::from_vec(noise, (mb, 1, x, y), &dev)?), index: None })]
             }
             "SetLatentNoiseMask" => {
-                // the latent's noise_mask, the mask reshaped to (-1, 1, h, w)
-                let z = match self.input(inp, "samples")? {
-                    Val::Latent(z) | Val::MaskedLatent(z, _) => z,
-                    _ => bail!("SetLatentNoiseMask: samples is not an SDXL latent"),
-                };
+                // samples.copy() with the noise_mask, the mask reshaped to (-1, 1, h, w)
+                let Val::Latent(l) = self.input(inp, "samples")? else { bail!("SetLatentNoiseMask: samples is not an SDXL latent") };
                 let Val::Mask(m) = self.input(inp, "mask")? else { bail!("SetLatentNoiseMask: mask is not a mask") };
                 let (mh, mw) = (m.dim(m.rank() - 2)?, m.dim(m.rank() - 1)?);
-                vec![Val::MaskedLatent(z, m.reshape(((), 1, mh, mw))?)]
+                vec![Val::Latent(Latent { mask: Some(m.reshape(((), 1, mh, mw))?), ..l })]
             }
             "DepthAnythingV2Preprocessor" => {
                 // comfyui_controlnet_aux: the checkpoint loaded for the call (the node loads and

@@ -27,6 +27,8 @@ WANT = [
     "transformer_blocks.0.ff.net.2",
     "transformer_blocks.0.audio_attn1.to_q",
     "transformer_blocks.0.audio_to_video_attn.to_k",
+    "transformer_blocks.2.attn1.to_q",
+    "transformer_blocks.2.ff.net.0.proj",
     "transformer_blocks.23.attn2.to_v",
     "transformer_blocks.47.ff.net.2",
 ]

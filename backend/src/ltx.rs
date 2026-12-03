@@ -1,6 +1,7 @@
 //! LTX-2.3's audio-video DiT, after ComfyUI's comfy/ldm/lightricks/av_model.py and
 //! model.py. Activations stay bf16 and every eager PyTorch step rounds where PyTorch's does:
-//! linears run as torch runs them (cuBLASLt bf16, or scaled_mm for the fp8 layers), attention is
+//! linears run as torch runs them (cuBLASLt bf16, or scaled_mm for the fp8 layers, or for an fp8
+//! layer marked full_precision_matrix_mult its weight dequantized to bf16 first), attention is
 //! FlashAttention-2 built and split as torch builds and splits it, and the elementwise sequences
 //! are ops.cu's ltx_* kernels.
 
@@ -12,10 +13,22 @@ use candle_core::{DType, Device, Tensor, D};
 const DIT: &str = "model.diffusion_model.";
 
 /// A linear layer as the checkpoint stores it: bf16, or e4m3 bytes with a per-tensor scale
-/// (layers that carry a `comfy_quant` entry).
+/// (layers that carry a `comfy_quant` entry). `full` is the entry's full_precision_matrix_mult:
+/// ComfyUI then multiplies in bf16 by the dequantized weight instead of quantizing the input for
+/// scaled_mm (MixedPrecisionOps.Linear with _full_precision_mm), as Kijai's fp8_scaled LTX-2.3
+/// files ask for every layer.
 pub enum Linear {
     Bf16 { w: Tensor, b: Tensor },
-    Fp8 { w: Tensor, scale: Tensor, one: Tensor, b: Tensor },
+    Fp8 { w: Tensor, scale: Tensor, one: Tensor, b: Tensor, full: bool },
+}
+
+/// A layer's `comfy_quant` entry says to multiply in full precision
+fn full_precision(st: &MmapedSafetensors, p: &str) -> bool {
+    st.get(&format!("{p}.comfy_quant"))
+        .ok()
+        .and_then(|v| serde_json::from_slice::<serde_json::Value>(v.data()).ok())
+        .and_then(|c| c["full_precision_matrix_mult"].as_bool())
+        .unwrap_or(false)
 }
 
 fn raw_u8(st: &MmapedSafetensors, name: &str, dev: &Device) -> Result<Tensor> {
@@ -312,6 +325,7 @@ impl Linear {
                     scale: Tensor::new(&[scale], dev)?,
                     one: Tensor::new(&[1f32], dev)?,
                     b,
+                    full: false,
                 },
                 None => Linear::Bf16 { w: kernels::upload(&f.bytes, DType::BF16, &f.shape, dev)?, b },
             });
@@ -320,6 +334,14 @@ impl Linear {
         let Some(w) = lin.lora_bf16(&layer, dev, loras)? else { return Ok(lin) };
         let out = match lin {
             Linear::Bf16 { b, .. } => Linear::Bf16 { w, b },
+            // A full-precision layer is cast with want_requant false, so its first cast hands
+            // the LoRA'd bf16 weight to the multiply unquantized. Under DynamicVRAM a layer that
+            // stays resident is quantized again in place at that cast and later casts multiply by
+            // that weight dequantized, while one that is evicted between calls starts from the
+            // file again every time: which of the two a call sees depends on comfy-aimdo's
+            // residency, so ComfyUI's numbers here are not reproduced yet. The unquantized weight
+            // is what every first and every evicted cast uses.
+            Linear::Fp8 { b, full: true, .. } => Linear::Bf16 { w, b },
             Linear::Fp8 { one, b, .. } => {
                 // ComfyUI's TensorCoreFP8E4M3Layout.quantize(scale="recalculate",
                 // stochastic_rounding=seed): the bf16 weight's amax in f32 over 448 (a CPU scalar
@@ -338,7 +360,7 @@ impl Linear {
                     let rng = crate::rng::CudaRandn::new(seed, loras.sms, 1536).randint_u8_gpu(scaled.elem_count(), dev)?;
                     kernels::ck_stochastic_round_e4m3(&scaled, &rng)?.reshape(scaled.dims())?
                 };
-                Linear::Fp8 { w: q, scale: Tensor::new(&[scale], dev)?, one, b }
+                Linear::Fp8 { w: q, scale: Tensor::new(&[scale], dev)?, one, b, full: false }
             }
         };
         loras.keep(&layer, &out)?;
@@ -378,7 +400,7 @@ impl Linear {
             let w = raw_u8(st, &format!("{p}.weight"), dev)?;
             let scale = fetch(st, &format!("{p}.weight_scale"), dev)?.to_dtype(DType::F32)?.reshape(1)?;
             let one = Tensor::new(&[1f32], dev)?;
-            Ok(Linear::Fp8 { w, scale, one, b })
+            Ok(Linear::Fp8 { w, scale, one, b, full: full_precision(st, p) })
         } else {
             Ok(Linear::Bf16 { w: fetch(st, &format!("{p}.weight"), dev)?, b })
         }
@@ -387,7 +409,9 @@ impl Linear {
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(match self {
             Linear::Bf16 { w, b } => kernels::torch_linear(x, w, b)?,
-            Linear::Fp8 { w, scale, one, b } => kernels::fp8_linear(x, w, scale, one, Some(b))?,
+            // weight.dequantize() (comfy_kitchen's dequantize_per_tensor_fp8 to bf16), F.linear
+            Linear::Fp8 { w, scale, b, full: true, .. } => kernels::torch_linear(x, &kernels::ck_dequant_e4m3_bf16(w, scale)?, b)?,
+            Linear::Fp8 { w, scale, one, b, .. } => kernels::fp8_linear(x, w, scale, one, Some(b))?,
         })
     }
 }

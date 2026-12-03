@@ -21,6 +21,8 @@ All notable changes to rustyui are listed here. The format follows
 
 ### Fixed
 
+- LTX-2.3: the published fp8 DiT (Kijai's `fp8_scaled` file) gives ComfyUI's frames and sound. Its
+  audio and cross-modal layers ask for full-precision multiplies, which rustyui ran in fp8.
 - Anima: a prompt under 64 tokens ran Qwen3's attention on the memory-efficient kernel where
   ComfyUI's torch takes its math path, which moved every picture (PSNR 31.5 dB against ComfyUI's).
   Anima's pictures are now ComfyUI's, value for value.
@@ -52,7 +54,7 @@ All notable changes to rustyui are listed here. The format follows
 
 ### In progress
 
-- LTX-2.3: the published fp8 DiT runs but does not match ComfyUI yet; the bf16 one does.
+- LTX-2.3: the fp8 DiT with LoRAs runs but does not match ComfyUI yet.
 
 ## [0.1.0]
 

@@ -41,9 +41,9 @@ capability 8.9, mostly an RTX 4090 and an RTX 4070 Ti SUPER); other setups are u
   ControlNet and the other nodes listed under [Supported nodes](#supported-nodes)), Anima text to
   image, ComfyUI's API, the editor, and the LTX-2.3 workflows described under
   [How it matches ComfyUI](#how-it-matches-comfyui), checked against ComfyUI as described there.
-- **Partial:** LTX-2.3 (`t2v` from the command line is silent; the published fp8 DiT runs but
-  does not match ComfyUI, the bf16 one does) and Anima (no LoRAs on the text encoder, no denoise
-  below 1, one picture a batch).
+- **Partial:** LTX-2.3 (`t2v` from the command line is silent; the published fp8 DiT with LoRAs
+  runs but does not match ComfyUI, without them it does) and Anima (no LoRAs on the text encoder,
+  no denoise below 1, one picture a batch).
 - **Not there yet:** other model families (SD 1.5, SD3, Flux and so on), any node not listed, and
   anything that is not Linux and NVIDIA. See [Limitations and roadmap](#limitations-and-roadmap).
 - There are no release binaries; it is built from source. Expect rough edges and changes.
@@ -153,7 +153,7 @@ pass. Change `ckpt_name` and `lora_name` to files you have.
 | Depth Anything V2 (Small, Base, Large) | Supported, as comfyui_controlnet_aux's preprocessor |
 | SAM 3 | Supported, as ComfyUI-RMBG's SAM3Segment |
 | RIFE 4.7 and 4.9 | Supported, as ComfyUI-Frame-Interpolation's RIFE VFI |
-| LTX-2.3 audio-video (distilled DiT, Gemma 3 text encoder, video and audio VAEs, latent upscalers) | In progress: the workflows below match ComfyUI; the fp8 DiT does not yet |
+| LTX-2.3 audio-video (distilled DiT, Gemma 3 text encoder, video and audio VAEs, latent upscalers) | In progress: the workflows below match ComfyUI, from the bf16 DiT or the fp8 one; the fp8 one with LoRAs does not yet |
 | Anima (DiT, Qwen3-0.6B text encoder, Wan 2.1 VAE) | Text to image, matching ComfyUI (see the Anima nodes below) |
 | Gemma 3 instruct, GGUF | Optional, for the prompt writer only |
 
@@ -189,11 +189,11 @@ against ComfyUI 0.39.0 (sizes and sha256 are the Hub's):
 
 The DiT file stores its scale-shift tables as f32; rustyui rounds them to bf16 when it loads them,
 as ComfyUI does. The fp8 file of the same repository
-(`ltx-2.3-22b-distilled-1.1_transformer_only_fp8_scaled.safetensors`) loads and runs, but its
-frames are not ComfyUI's (PSNR 31.5 dB against ComfyUI's on the example above), so use the bf16
-one. The cause is not known yet: the fp8 linears are checked against torch's on their own (see
-[How it matches ComfyUI](#how-it-matches-comfyui)), but a whole render from this file has not been
-matched.
+(`ltx-2.3-22b-distilled-1.1_transformer_only_fp8_scaled.safetensors`, 25 GB) gives ComfyUI's
+frames and sound too, on the example above and with guides: its video layers multiply in fp8 and
+its audio and cross-modal layers in bf16 (`full_precision_matrix_mult`), as ComfyUI runs them.
+With LoRAs on this file ComfyUI's numbers depend on which layers its DynamicVRAM keeps on the card
+between calls, and rustyui does not reproduce them yet; use the bf16 file for LoRAs.
 
 ## Supported nodes
 
@@ -569,7 +569,7 @@ ComfyUI-Impact-Pack), the node is checked stage by stage against the pack's own 
 ComfyUI's Python, and whole graphs against the PNG ComfyUI makes with the pack loaded.
 
 **LTX-2.3.** Every piece of the video pipeline reproduces ComfyUI's tensors exactly: fp8 linears as
-torch's `scaled_mm`, attention as torch's SDPA picks it (FlashAttention-2, or cuDNN's graph for a
+torch's `scaled_mm` (or dequantized to bf16 where the file asks for full precision), attention as torch's SDPA picks it (FlashAttention-2, or cuDNN's graph for a
 masked attention, built as torch builds it), comfy_kitchen's fused kernels compiled from their own
 source, Gemma 3 in f32 on the full padded sequence (its attention on torch's memory-efficient
 kernel, built from torch's source), the text projection and connectors, the 48-block DiT, the

@@ -287,6 +287,70 @@ pub fn interpolate_linear(x: &[f32], shape: &[usize], size: &[usize]) -> anyhow:
     Ok(out)
 }
 
+/// One output position's four source indices and weights along a dimension, as
+/// HelperInterpCubic::compute_indices_weights makes them (aten/src/ATen/native/cpu/UpSampleKernel.cpp
+/// and UpSample.h, torch 2.11) for align_corners False and no scale factor: the source index
+/// `scale * (i + 0.5) - 0.5` (fused, unclamped), its floor held under the size, the fraction
+/// clamped to [0, 1], the four taps from one before the floor clamped into the dimension, and
+/// get_cubic_upsample_coefficients with A = -0.75 in f32 (`t + 1.0` and `1.0 - t` through double, as
+/// C++ promotes them). The AVX2 / AVX-512 builds fuse cubic_convolution2's first two steps and
+/// cubic_convolution1's first, not their last; the weights were checked against torch's own by
+/// interpolating one-hot rows (2026-12-03).
+fn cubic_taps(n_in: usize, n_out: usize, fused: bool) -> Vec<([usize; 4], [f32; 4])> {
+    let fma = |a: f32, b: f32, c: f32| if fused { a.mul_add(b, c) } else { a * b + c };
+    // ((A + 2) * x - (A + 3)) * x * x + 1 and ((A * x - 5 * A) * x + 8 * A) * x - 4 * A
+    let conv1 = |x: f32| fma(1.25, x, -2.25) * x * x + 1.0;
+    let conv2 = |x: f32| fma(fma(-0.75, x, 3.75), x, -6.0) * x + 3.0;
+    let scale = n_in as f32 / n_out as f32;
+    (0..n_out)
+        .map(|i| {
+            let src = fma(scale, i as f32 + 0.5, -0.5);
+            let idx = (src.floor() as i64).min(n_in as i64 - 1);
+            let t = (src - idx as f32).max(0.0).min(1.0);
+            let x2 = (1.0 - t as f64) as f32;
+            let w = [conv2((t as f64 + 1.0) as f32), conv1(t), conv1(x2), conv2((x2 as f64 + 1.0) as f32)];
+            let at = |j: i64| (idx + j - 1).clamp(0, n_in as i64 - 1) as usize;
+            ([at(0), at(1), at(2), at(3)], w)
+        })
+        .collect()
+}
+
+/// `F.interpolate(x, size, mode="bicubic")` on a contiguous f32 CPU tensor (N, C, H, W), align_corners
+/// False and no scale factors, as upsample_generic_Nd_kernel_impl computes it with HelperInterpCubic:
+/// each output a nest of the two dimensions, height outermost, each four taps summed by the
+/// interp_size-4 loop that GCC unrolls and fuses like the two-tap one, fma(t0, w0, t1 * w1) and then
+/// fma(t2, w2, .) and fma(t3, w3, .). Float bicubic has no channels-last kernel, so the memory order
+/// does not change the sums. Checked against torch 2.11 on latents up and down (2026-12-03).
+pub fn interpolate_cubic(x: &[f32], shape: &[usize], size: &[usize]) -> anyhow::Result<Vec<f32>> {
+    anyhow::ensure!(shape.len() == 4 && size.len() == 2, "interpolate bicubic: a {}-d tensor to a {}-d size", shape.len(), size.len());
+    let (h, w) = (shape[2], shape[3]);
+    anyhow::ensure!(x.len() == shape.iter().product::<usize>(), "interpolate: {} values for the shape {shape:?}", x.len());
+    if [h, w] == size {
+        return Ok(x.to_vec());
+    }
+    let fused = vector_block() > 0;
+    let sum4 = |t: [f32; 4], w: [f32; 4]| {
+        if fused {
+            let o = t[0].mul_add(w[0], t[1] * w[1]);
+            t[3].mul_add(w[3], t[2].mul_add(w[2], o))
+        } else {
+            t[0] * w[0] + t[1] * w[1] + t[2] * w[2] + t[3] * w[3]
+        }
+    };
+    let (ty, tx) = (cubic_taps(h, size[0], fused), cubic_taps(w, size[1], fused));
+    let mut out = Vec::with_capacity(shape[0] * shape[1] * size[0] * size[1]);
+    for p in 0..shape[0] * shape[1] {
+        let plane = &x[p * h * w..(p + 1) * h * w];
+        for (iy, wy) in &ty {
+            for (ix, wx) in &tx {
+                let row = |r: usize| sum4([plane[r * w + ix[0]], plane[r * w + ix[1]], plane[r * w + ix[2]], plane[r * w + ix[3]]], *wx);
+                out.push(sum4([row(iy[0]), row(iy[1]), row(iy[2]), row(iy[3])], *wy));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// `tensor ** exp` for a contiguous f32 tensor on the CPU, as pow_tensor_scalar_optimized_kernel
 /// computes it for an exponent it has no shortcut for (not 2, 3, -2, 0.5, -0.5 or -1): Sleef's
 /// powf on the vectorized blocks (the exponent as a float), and on the tail std::pow(float, double),
@@ -654,5 +718,29 @@ mod tests {
         let out = super::interpolate_linear(&x, &[1, 2, 2, 3, 2], &[3, 4, 5]).unwrap();
         assert_eq!(bits(&out[..6]), [0x3b8bb500, 0x3c6bd541, 0x3d60f010, 0x3dc37569, 0x3dd834c0, 0x3e38938d]);
         assert_eq!(out.iter().fold(0u32, |s, v| s.wrapping_add(v.to_bits())), 1712105225);
+    }
+
+    #[test]
+    fn bicubic_like_torch() {
+        // F.interpolate(x, size=(7, 4), mode="bicubic") from torch 2.11's AVX-512 build on
+        // x = sin(0.37 * arange(30)) * 2.5 as a 5x6 plane: down one way, up the other, taps
+        // clamped at both edges
+        let x: Vec<f32> = [
+            0x00000000, 0x3f676f13, 0x3fd7c5aa, 0x400f4fd1, 0x401f5748, 0x4019cdd5, 0x3ffee6a5, 0x3fa7b1b4, 0x3ee729c6, 0xbeefbcb1,
+            0xbfa98c2e, 0xc0001b51, 0xc01a19d8, 0xc01f3d06, 0xc00ed2d8, 0xbfd6281e, 0xbf635cbb, 0x3c8b9024, 0x3f6b7ea0, 0x3fd960a6,
+            0x400fcb16, 0x401f6fa4, 0x40197ffd, 0x3ffd939f, 0x3fa5d53f, 0x3ede941c, 0xbef84cc3, 0xbfab649c, 0xc000c1cb, 0xc01a6407,
+        ]
+        .iter()
+        .map(|&b: &u32| f32::from_bits(b))
+        .collect();
+        let out = super::interpolate_cubic(&x, &[1, 1, 5, 6], &[7, 4]).unwrap();
+        assert_eq!(
+            bits(&out),
+            [
+                0x3d358436, 0x3fc562e8, 0x402674bd, 0x403155d8, 0x3fcdfe7e, 0x3fae4a7f, 0x3f23d13c, 0xbe7f3b2e, 0x3f43653f, 0xbebd8d4a,
+                0xbfb87018, 0xbfff39cd, 0xc01bd78c, 0xc0167e42, 0xbfbbed0a, 0xbe244b9c, 0xbd33eca4, 0x3f884d93, 0x3feff41c, 0x4002a574,
+                0x3fbc097c, 0x3fce3765, 0x3f9baae4, 0x3ee7775a, 0x3f919202, 0xbecd5687, 0xbff1b8d7, 0xc02c5a47,
+            ]
+        );
     }
 }

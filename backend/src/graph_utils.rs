@@ -69,8 +69,8 @@ fn read_rgba(path: &std::path::Path) -> Result<(Vec<u8>, usize, usize)> {
 /// comfy.utils.common_upscale on a LATENT (b, c, h, w) to (b, c, height, width), as ComfyUI runs it
 /// on the CPU, where its latents live: "center" crops to the new aspect first; "nearest-exact"
 /// picks min(floor((i + 0.5) * scale), n - 1), the product a double rounded to float as torch's
-/// floorf takes it, scale in / out in float; "bilinear" is torch's CPU F.interpolate (torchcpu).
-/// The other methods (area, bicubic, bislerp) are refused for now.
+/// floorf takes it, scale in / out in float; "bilinear" and "bicubic" are torch's CPU F.interpolate
+/// (torchcpu). The other methods (area, bislerp) are refused for now.
 pub(super) fn latent_upscale(z: &Tensor, width: usize, height: usize, method: &str, crop: &str) -> Result<Tensor> {
     let (b, c, oh, ow) = z.dims4()?;
     anyhow::ensure!(width > 0 && height > 0, "cannot upscale a latent to {width}x{height}");
@@ -108,7 +108,8 @@ pub(super) fn latent_upscale(z: &Tensor, width: usize, height: usize, method: &s
             out
         }
         "bilinear" => crate::torchcpu::interpolate_linear(&x, &[b, c, ih, iw], &[height, width])?,
-        other => bail!("LatentUpscale: upscale_method {other} is not implemented yet (nearest-exact and bilinear are)"),
+        "bicubic" => crate::torchcpu::interpolate_cubic(&x, &[b, c, ih, iw], &[height, width])?,
+        other => bail!("LatentUpscale: upscale_method {other} is not implemented yet (nearest-exact, bilinear and bicubic are)"),
     };
     Ok(Tensor::from_vec(out, (b, c, height, width), &dev)?)
 }

@@ -6399,5 +6399,370 @@
    "style fusion",
    "weighted blend"
   ]
+ },
+ "LatentFlip": {
+  "input": {
+   "required": {
+    "samples": [
+     "LATENT"
+    ],
+    "flip_method": [
+     [
+      "x-axis: vertically",
+      "y-axis: horizontally"
+     ]
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples",
+    "flip_method"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "name": "LatentFlip",
+  "display_name": "Flip Latent",
+  "description": "",
+  "python_module": "nodes",
+  "category": "model/latent/transform",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "search_aliases": [
+   "mirror latent"
+  ]
+ },
+ "LatentRotate": {
+  "input": {
+   "required": {
+    "samples": [
+     "LATENT"
+    ],
+    "rotation": [
+     [
+      "none",
+      "90 degrees",
+      "180 degrees",
+      "270 degrees"
+     ]
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples",
+    "rotation"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "name": "LatentRotate",
+  "display_name": "Rotate Latent",
+  "description": "",
+  "python_module": "nodes",
+  "category": "model/latent/transform",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "search_aliases": []
+ },
+ "LatentCrop": {
+  "input": {
+   "required": {
+    "samples": [
+     "LATENT"
+    ],
+    "width": [
+     "INT",
+     {
+      "default": 512,
+      "min": 64,
+      "max": 16384,
+      "step": 8
+     }
+    ],
+    "height": [
+     "INT",
+     {
+      "default": 512,
+      "min": 64,
+      "max": 16384,
+      "step": 8
+     }
+    ],
+    "x": [
+     "INT",
+     {
+      "default": 0,
+      "min": 0,
+      "max": 16384,
+      "step": 8
+     }
+    ],
+    "y": [
+     "INT",
+     {
+      "default": 0,
+      "min": 0,
+      "max": 16384,
+      "step": 8
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples",
+    "width",
+    "height",
+    "x",
+    "y"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "name": "LatentCrop",
+  "display_name": "Crop Latent",
+  "description": "",
+  "python_module": "nodes",
+  "category": "model/latent/transform",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "search_aliases": [
+   "trim latent",
+   "cut latent"
+  ]
+ },
+ "LatentBlend": {
+  "input": {
+   "required": {
+    "samples1": [
+     "LATENT"
+    ],
+    "samples2": [
+     "LATENT"
+    ],
+    "blend_factor": [
+     "FLOAT",
+     {
+      "default": 0.5,
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples1",
+    "samples2",
+    "blend_factor"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "name": "LatentBlend",
+  "display_name": "Latent Blend",
+  "description": "",
+  "python_module": "nodes",
+  "category": "experimental",
+  "output_node": false,
+  "has_intermediate_output": false,
+  "search_aliases": [
+   "mix latents",
+   "interpolate latents"
+  ]
+ },
+ "LatentAdd": {
+  "input": {
+   "required": {
+    "samples1": [
+     "LATENT",
+     {}
+    ],
+    "samples2": [
+     "LATENT",
+     {}
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples1",
+    "samples2"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "output_tooltips": [
+   null
+  ],
+  "output_matchtypes": null,
+  "name": "LatentAdd",
+  "display_name": null,
+  "description": "",
+  "python_module": "comfy_extras.nodes_latent",
+  "category": "model/latent/advanced",
+  "output_node": false,
+  "deprecated": false,
+  "experimental": false,
+  "dev_only": false,
+  "api_node": false,
+  "price_badge": null,
+  "search_aliases": [
+   "combine latents",
+   "sum latents"
+  ],
+  "essentials_category": null,
+  "has_intermediate_output": false
+ },
+ "LatentSubtract": {
+  "input": {
+   "required": {
+    "samples1": [
+     "LATENT",
+     {}
+    ],
+    "samples2": [
+     "LATENT",
+     {}
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples1",
+    "samples2"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "output_tooltips": [
+   null
+  ],
+  "output_matchtypes": null,
+  "name": "LatentSubtract",
+  "display_name": null,
+  "description": "",
+  "python_module": "comfy_extras.nodes_latent",
+  "category": "model/latent/advanced",
+  "output_node": false,
+  "deprecated": false,
+  "experimental": false,
+  "dev_only": false,
+  "api_node": false,
+  "price_badge": null,
+  "search_aliases": [
+   "difference latent",
+   "remove features"
+  ],
+  "essentials_category": null,
+  "has_intermediate_output": false
+ },
+ "LatentMultiply": {
+  "input": {
+   "required": {
+    "samples": [
+     "LATENT",
+     {}
+    ],
+    "multiplier": [
+     "FLOAT",
+     {
+      "default": 1.0,
+      "min": -10.0,
+      "max": 10.0,
+      "step": 0.01
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "samples",
+    "multiplier"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "LATENT"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "LATENT"
+  ],
+  "output_tooltips": [
+   null
+  ],
+  "output_matchtypes": null,
+  "name": "LatentMultiply",
+  "display_name": null,
+  "description": "",
+  "python_module": "comfy_extras.nodes_latent",
+  "category": "model/latent/advanced",
+  "output_node": false,
+  "deprecated": false,
+  "experimental": false,
+  "dev_only": false,
+  "api_node": false,
+  "price_badge": null,
+  "search_aliases": [
+   "scale latent",
+   "amplify latent",
+   "latent gain"
+  ],
+  "essentials_category": null,
+  "has_intermediate_output": false
  }
 }

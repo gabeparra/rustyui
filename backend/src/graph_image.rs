@@ -2,7 +2,9 @@
 //! defines it: ImageInvert, ImageBatch, EmptyImage, PreviewImage, ConditioningZeroOut and
 //! ImagePadForOutpaint (nodes.py), ImageCrop, RepeatImageBatch, ImageFlip and ImageRotate
 //! (comfy_extras/nodes_images.py), PrimitiveString, PrimitiveInt, PrimitiveFloat and
-//! PrimitiveBoolean (comfy_extras/nodes_primitive.py).
+//! PrimitiveBoolean (comfy_extras/nodes_primitive.py), LatentComposite, LatentFlip, LatentRotate,
+//! LatentCrop and LatentBlend (nodes.py), and LatentAdd, LatentSubtract and LatentMultiply
+//! (comfy_extras/nodes_latent.py).
 //!
 //! ComfyUI holds an IMAGE as f32 on the CPU, (N, H, W, C). Here it is (N, C, H, W) on the card;
 //! what these nodes compute is the same f32 arithmetic either way, or no arithmetic at all.
@@ -27,7 +29,39 @@ pub const IMAGE_NODES: &[&str] = &[
     "LatentComposite",
     "ImageCompositeMasked",
     "ImagePadForOutpaint",
+    "LatentFlip",
+    "LatentRotate",
+    "LatentCrop",
+    "LatentBlend",
+    "LatentAdd",
+    "LatentSubtract",
+    "LatentMultiply",
 ];
+
+/// rot90 over the last two dimensions of an (n, c, h, w) value, from the width axis towards the
+/// height axis as torch.rot90(x, k, dims=[3, 2]) turns it: what ImageRotate (dims=[2, 1] on NHWC)
+/// and LatentRotate both do
+fn rot90_wh(x: &Tensor, rotation: &str) -> Result<Tensor> {
+    Ok(if rotation.starts_with("90") {
+        x.flip(&[2])?.transpose(2, 3)?
+    } else if rotation.starts_with("180") {
+        x.flip(&[2, 3])?
+    } else if rotation.starts_with("270") {
+        x.flip(&[3])?.transpose(2, 3)?
+    } else {
+        x.clone()
+    })
+}
+
+/// f(a, b) value by value over two f32 values of one shape, on the CPU: Rust rounds each
+/// operation as torch's CPU kernels do (no fused multiply-add), so `a * ka + b * kb` is torch's
+/// `a * ka + b * kb` on ComfyUI's CPU latents and conditioning
+fn zip_f32(a: &Tensor, b: &Tensor, dev: &Device, f: impl Fn(f32, f32) -> f32) -> Result<Tensor> {
+    anyhow::ensure!(a.dims() == b.dims(), "shapes {:?} and {:?}", a.dims(), b.dims());
+    let av: Vec<f32> = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    let bv: Vec<f32> = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    Ok(Tensor::from_vec(av.iter().zip(&bv).map(|(&x, &y)| f(x, y)).collect::<Vec<f32>>(), a.dims(), dev)?)
+}
 
 /// comfy.utils.repeat_to_batch_size for (n, ...) values `per` long each: the first `b` items,
 /// repeated as often as it takes
@@ -97,6 +131,18 @@ impl Engine {
     /// The folder PreviewImage writes to: `temp` beside the models folder, as ComfyUI keeps it
     pub fn temp_dir(&self) -> PathBuf {
         self.models.parent().unwrap_or(&self.models).join("temp")
+    }
+
+    /// An SDXL LATENT input: its samples and its noise mask, which the latent nodes here hand on
+    /// unchanged, as ComfyUI's samples.copy() keeps it
+    fn sdxl_latent(&mut self, inp: &serde_json::Map<String, Value>, name: &str, class: &str) -> Result<(Tensor, Option<Tensor>)> {
+        let (z, m) = match self.input(inp, name)? {
+            Val::Latent(z) => (z, None),
+            Val::MaskedLatent(z, m) => (z, Some(m)),
+            _ => bail!("{class}: {name} is not an SDXL latent"),
+        };
+        anyhow::ensure!(z.rank() == 4, "{class}: a latent of shape {:?} is not implemented yet", z.dims());
+        Ok((z, m))
     }
 
     /// The nodes of this file, or None for another class
@@ -186,16 +232,7 @@ impl Engine {
                 // the height axis, k quarter turns
                 let img = image(self, "image")?;
                 let rotation = self.text_arg(inp, "rotation")?;
-                let out = if rotation.starts_with("90") {
-                    img.flip(&[2])?.transpose(2, 3)?
-                } else if rotation.starts_with("180") {
-                    img.flip(&[2, 3])?
-                } else if rotation.starts_with("270") {
-                    img.flip(&[3])?.transpose(2, 3)?
-                } else {
-                    img
-                };
-                vec![Val::Image(out.contiguous()?)]
+                vec![Val::Image(rot90_wh(&img, &rotation)?.contiguous()?)]
             }
             "ConditioningZeroOut" => {
                 // zeros in place of the conditioning and of its pooled output; what else the
@@ -362,6 +399,78 @@ impl Engine {
                     mask[(top + i) * nw + left..(top + i) * nw + left + w].copy_from_slice(&inner[i * w..(i + 1) * w]);
                 }
                 vec![Val::Image(Tensor::from_vec(out, (n, c, nh, nw), &dev)?), Val::Mask(Tensor::from_vec(mask, (1, nh, nw), &dev)?)]
+            }
+            "LatentFlip" | "LatentRotate" | "LatentCrop" | "LatentMultiply" => {
+                let (z, mask) = self.sdxl_latent(inp, "samples", class)?;
+                let out = match class {
+                    // torch.flip over the rows ("x-axis: vertically") or the columns
+                    "LatentFlip" => {
+                        let method = self.text_arg(inp, "flip_method")?;
+                        match method.chars().next() {
+                            Some('x') => z.flip(&[2])?,
+                            Some('y') => z.flip(&[3])?,
+                            _ => z,
+                        }
+                    }
+                    "LatentRotate" => rot90_wh(&z, &self.text_arg(inp, "rotation")?)?,
+                    "LatentCrop" => {
+                        // samples[:, :, y:y + height // 8, x:x + width // 8], the corner (x // 8,
+                        // y // 8) held at least 8 latent pixels from the far edges, the slice cut at
+                        // the latent's border as Python cuts it
+                        let (_, _, h, w) = z.dims4()?;
+                        anyhow::ensure!(h >= 8 && w >= 8, "LatentCrop: a latent under 64x64 pixels is not implemented yet");
+                        let (x, y) = ((self.int_arg(inp, "x")? / 8).min(w - 8), (self.int_arg(inp, "y")? / 8).min(h - 8));
+                        let (cw, ch) = (self.int_arg(inp, "width")? / 8, self.int_arg(inp, "height")? / 8);
+                        let (cw, ch) = (cw.min(w - x), ch.min(h - y));
+                        anyhow::ensure!(cw >= 1 && ch >= 1, "LatentCrop: nothing left of the latent");
+                        z.narrow(2, y, ch)?.narrow(3, x, cw)?
+                    }
+                    // s1 * multiplier, the Python float made f32
+                    _ => {
+                        let k = self.float_arg(inp, "multiplier")? as f32;
+                        zip_f32(&z, &z, &dev, |a, _| a * k)?
+                    }
+                };
+                let out = out.contiguous()?;
+                vec![match mask {
+                    Some(m) => Val::MaskedLatent(out, m),
+                    None => Val::Latent(out),
+                }]
+            }
+            "LatentBlend" | "LatentAdd" | "LatentSubtract" => {
+                // samples1's dict with new samples: LatentBlend (nodes.py, its one "normal" mode)
+                // s1 * blend_factor + s2 * (1 - blend_factor); LatentAdd and LatentSubtract
+                // (comfy_extras/nodes_latent.py) s1 + s2 and s1 - s2, s2 first brought to s1's batch
+                // by repeat_to_batch_size
+                let (a, mask) = self.sdxl_latent(inp, "samples1", class)?;
+                let (b, _) = self.sdxl_latent(inp, "samples2", class)?;
+                let (na, ca, ha, wa) = a.dims4()?;
+                let (nb, cb, hb, wb) = b.dims4()?;
+                anyhow::ensure!(
+                    (ca, ha, wa) == (cb, hb, wb) && (class != "LatentBlend" || na == nb),
+                    "{class}: latents of shapes {:?} and {:?} (ComfyUI resizes the second) are not implemented yet",
+                    a.dims(),
+                    b.dims()
+                );
+                let b = if nb == na {
+                    b
+                } else {
+                    let v: Vec<f32> = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                    Tensor::from_vec(repeat_to_batch(&v, cb * hb * wb, na), (na, cb, hb, wb), &dev)?
+                };
+                let out = match class {
+                    "LatentBlend" => {
+                        let f = self.float_arg(inp, "blend_factor")?;
+                        let (ka, kb) = (f as f32, (1.0 - f) as f32);
+                        zip_f32(&a, &b, &dev, |x, y| x * ka + y * kb)?
+                    }
+                    "LatentAdd" => zip_f32(&a, &b, &dev, |x, y| x + y)?,
+                    _ => zip_f32(&a, &b, &dev, |x, y| x - y)?,
+                };
+                vec![match mask {
+                    Some(m) => Val::MaskedLatent(out, m),
+                    None => Val::Latent(out),
+                }]
             }
             "PrimitiveString" => vec![Val::Str(self.text_arg(inp, "value")?)],
             "PrimitiveInt" => vec![Val::Int(self.arg(inp, "value")?.as_i64().context("PrimitiveInt: value is not a whole number")?)],

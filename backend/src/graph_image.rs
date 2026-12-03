@@ -440,18 +440,25 @@ impl Engine {
             "LatentBlend" | "LatentAdd" | "LatentSubtract" => {
                 // samples1's dict with new samples: LatentBlend (nodes.py, its one "normal" mode)
                 // s1 * blend_factor + s2 * (1 - blend_factor); LatentAdd and LatentSubtract
-                // (comfy_extras/nodes_latent.py) s1 + s2 and s1 - s2, s2 first brought to s1's batch
-                // by repeat_to_batch_size
+                // (comfy_extras/nodes_latent.py) s1 + s2 and s1 - s2, s2 first brought to s1's size
+                // (reshape_latent_to: common_upscale bilinear with a centre crop, on the CPU) and
+                // batch (repeat_to_batch_size)
                 let (a, mask) = self.sdxl_latent(inp, "samples1", class)?;
                 let (b, _) = self.sdxl_latent(inp, "samples2", class)?;
                 let (na, ca, ha, wa) = a.dims4()?;
                 let (nb, cb, hb, wb) = b.dims4()?;
                 anyhow::ensure!(
-                    (ca, ha, wa) == (cb, hb, wb) && (class != "LatentBlend" || na == nb),
-                    "{class}: latents of shapes {:?} and {:?} (ComfyUI resizes the second) are not implemented yet",
+                    ca == cb && (class != "LatentBlend" || (nb, hb, wb) == (na, ha, wa)),
+                    "{class}: latents of shapes {:?} and {:?} are not implemented yet{}",
                     a.dims(),
-                    b.dims()
+                    b.dims(),
+                    if class == "LatentBlend" { " (ComfyUI resizes the second with bicubic)" } else { "" }
                 );
+                let (b, hb, wb) = if (hb, wb) == (ha, wa) {
+                    (b, hb, wb)
+                } else {
+                    (super::util_nodes::latent_upscale(&b, wa, ha, "bilinear", "center")?, ha, wa)
+                };
                 let b = if nb == na {
                     b
                 } else {

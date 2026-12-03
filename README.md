@@ -216,7 +216,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `EmptyLatentImage`, `VAEEncode`, `VAEDecode` | |
 | `KSampler`, `KSamplerAdvanced` | samplers `euler`, `euler_ancestral`, `euler_ancestral_cfg_pp`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_2m_sde_gpu`, `er_sde`; schedulers `simple`, `normal`, `karras`, `sgm_uniform`, `beta`; denoise below 1; the advanced node's start and end steps, noise off and leftover noise, for passes that hand a latent on |
 | `LatentUpscale`, `LatentUpscaleBy` | `nearest-exact`, `bilinear` |
-| `LatentFlip`, `LatentRotate`, `LatentCrop`, `LatentBlend`, `LatentAdd`, `LatentSubtract`, `LatentMultiply` | a noise mask passes through unchanged, as in ComfyUI. Not yet: blending or adding latents of different sizes (ComfyUI resizes the second) |
+| `LatentFlip`, `LatentRotate`, `LatentCrop`, `LatentBlend`, `LatentAdd`, `LatentSubtract`, `LatentMultiply` | a noise mask passes through unchanged, as in ComfyUI; `LatentAdd` and `LatentSubtract` resize a second latent of another size as ComfyUI does (bilinear, centre crop). Not yet: `LatentBlend` of two sizes (bicubic) |
 | `LoadImage`, `LoadImageMask`, `SetLatentNoiseMask`, `VAEEncodeForInpaint`, `ImagePadForOutpaint` | img2img, inpainting and outpainting (the padded picture's feathered mask into either masked encode) |
 | `UpscaleModelLoader`, `ImageUpscaleWithModel` | tiled 512 px with 32 px of overlap, as `comfy.utils.tiled_scale` |
 | `ImageScale`, `ImageScaleBy`, `ImageScaleToTotalPixels` | `lanczos`, `bilinear` |

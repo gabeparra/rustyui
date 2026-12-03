@@ -99,7 +99,15 @@ pub(crate) fn mem_available() -> usize {
 /// Makes the host copy of blocks `list` of the DiT `key` unless it is there: only with 16 GB of
 /// RAM to spare beside it (RUSTYUI_NO_PIN=1 never). A copy of this DiT that lacks some of them
 /// (one block more is streamed than before) gets those added; copying all of them again took 7 s.
-fn ensure_host_blocks(key: &str, st: &MmapedSafetensors, list: &[usize], dev: &Device) -> Result<()> {
+/// The tensors named in `skip` are left out (the weights LoRAs were folded into, which upload
+/// from their own page-locked copies).
+fn ensure_host_blocks(
+    key: &str,
+    st: &MmapedSafetensors,
+    list: &[usize],
+    dev: &Device,
+    skip: &std::collections::HashSet<String>,
+) -> Result<()> {
     let same = HOST_BLOCKS.with(|h| h.borrow().as_ref().is_some_and(|hb| hb.key == key));
     if !same {
         drop_host_blocks();
@@ -118,7 +126,7 @@ fn ensure_host_blocks(key: &str, st: &MmapedSafetensors, list: &[usize], dev: &D
             // nothing may read or free a block's uploads before the main stream waits for them
             // (when the block is used), so an fp8 layer's scale (cast as it loads) keeps the
             // ordered upload, and the scale-shift tables are kept already cast to bf16
-            if !n.starts_with(&prefix) || n.ends_with("weight_scale") {
+            if !n.starts_with(&prefix) || n.ends_with("weight_scale") || skip.contains(&n) {
                 continue;
             }
             let f32_table = n.contains("scale_shift_table") && format!("{:?}", v.dtype()) == "F32";
@@ -231,9 +239,50 @@ pub struct Loras {
 /// A layer's weight with its LoRAs folded in: e4m3 bytes and the new scale for an fp8 layer, bf16
 /// bytes for the rest
 struct Folded {
-    bytes: Vec<u8>,
+    bytes: HostBytes,
     shape: Vec<usize>,
     scale: Option<f32>,
+}
+
+/// Bytes kept in host memory: page-locked while there is RAM to spare (a streamed block's folded
+/// layers then upload by DMA beside the block before them), else ordinary memory
+enum HostBytes {
+    Pinned(kernels::PinnedBytes),
+    Plain(Vec<u8>),
+}
+
+impl HostBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            HostBytes::Pinned(p) => p.as_slice(),
+            HostBytes::Plain(v) => v,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// `t`'s bytes off the card; page-locked unless that would leave under 16 GB of RAM, or with
+    /// RUSTYUI_NO_PIN=1
+    fn download(t: &Tensor) -> Result<Self> {
+        let len = t.elem_count() * t.dtype().size_in_bytes();
+        if std::env::var_os("RUSTYUI_NO_PIN").is_none() && mem_available() > len + (16usize << 30) {
+            if let Ok(p) = kernels::download_pinned(t) {
+                return Ok(HostBytes::Pinned(p));
+            }
+        }
+        let t = t.flatten_all()?;
+        Ok(HostBytes::Plain(match t.dtype() {
+            DType::U8 => t.to_vec1::<u8>()?,
+            DType::BF16 => {
+                let v = t.to_vec1::<half::bf16>()?;
+                // the bf16 values' own bytes
+                unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }.to_vec()
+            }
+            other => anyhow::bail!("a folded weight of {other:?}"),
+        }))
+    }
 }
 
 /// comfy.utils.string_to_seed: CRC-32 (0xEDB88320, reflected) of the key's characters
@@ -262,17 +311,10 @@ impl Loras {
     /// Keeps a folded layer's weight in host memory (`folded`)
     fn keep(&self, layer: &str, lin: &Linear) -> Result<()> {
         let f = match lin {
-            Linear::Fp8 { w, scale, .. } => Folded {
-                bytes: w.flatten_all()?.to_vec1::<u8>()?,
-                shape: w.dims().to_vec(),
-                scale: Some(scale.flatten_all()?.to_vec1::<f32>()?[0]),
-            },
-            Linear::Bf16 { w, .. } => {
-                let v = w.flatten_all()?.to_vec1::<half::bf16>()?;
-                // the bf16 values' own bytes
-                let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }.to_vec();
-                Folded { bytes, shape: w.dims().to_vec(), scale: None }
+            Linear::Fp8 { w, scale, .. } => {
+                Folded { bytes: HostBytes::download(w)?, shape: w.dims().to_vec(), scale: Some(scale.flatten_all()?.to_vec1::<f32>()?[0]) }
             }
+            Linear::Bf16 { w, .. } => Folded { bytes: HostBytes::download(w)?, shape: w.dims().to_vec(), scale: None },
         };
         self.folded.borrow_mut().insert(layer.to_string(), f);
         Ok(())
@@ -282,6 +324,11 @@ impl Loras {
     pub fn kept(&self) -> (usize, usize) {
         let f = self.folded.borrow();
         (f.len(), f.values().map(|v| v.bytes.len()).sum())
+    }
+
+    /// Of those bytes, how many are page-locked
+    pub fn kept_pinned(&self) -> usize {
+        self.folded.borrow().values().filter(|v| matches!(v.bytes, HostBytes::Pinned(_))).map(|v| v.bytes.len()).sum()
     }
 
     /// Each file's layers that name no weight of the checkpoint (a LoRA for another model)
@@ -321,13 +368,13 @@ impl Linear {
             let b = fetch(st, &format!("{p}.bias"), dev)?;
             return Ok(match f.scale {
                 Some(scale) => Linear::Fp8 {
-                    w: kernels::upload(&f.bytes, DType::U8, &f.shape, dev)?,
+                    w: kernels::upload(f.bytes.as_slice(), DType::U8, &f.shape, dev)?,
                     scale: Tensor::new(&[scale], dev)?,
                     one: Tensor::new(&[1f32], dev)?,
                     b,
                     full: false,
                 },
-                None => Linear::Bf16 { w: kernels::upload(&f.bytes, DType::BF16, &f.shape, dev)?, b },
+                None => Linear::Bf16 { w: kernels::upload(f.bytes.as_slice(), DType::BF16, &f.shape, dev)?, b },
             });
         }
         let lin = Self::load(st, p, dev)?;
@@ -1542,9 +1589,10 @@ impl BlockCache {
         self.all_folded = true;
         let (layers, bytes) = loras.kept();
         eprintln!(
-            "[ltx] LoRAs folded into {layers} layers of {i} blocks in {:.1}s, {:.1} GB kept in RAM",
+            "[ltx] LoRAs folded into {layers} layers of {i} blocks in {:.1}s, {:.1} GB kept in RAM ({:.1} GB of it page-locked)",
             t.elapsed().as_secs_f64(),
-            bytes as f64 / 1e9
+            bytes as f64 / 1e9,
+            loras.kept_pinned() as f64 / 1e9
         );
         Ok(())
     }
@@ -1658,10 +1706,14 @@ impl BlockCache {
         if !all {
             self.evict_to(self.reserve + self.streaming_need(), dev)?;
             let list: Vec<usize> = (0..self.order.len()).filter(|&k| self.resident.get(k).is_none_or(|b| b.is_none())).collect();
-            // a page-locked host copy of them, so each step's uploads are DMA (folded LoRA layers
-            // upload from their own host copies, through the staging buffer)
-            if let (Some(key), None) = (&self.key, &self.loras) {
-                ensure_host_blocks(key, st, &list, dev)?;
+            // a page-locked host copy of them, so each step's uploads are DMA; the layers LoRAs
+            // were folded into upload from their own host copies instead (Loras::keep)
+            if let Some(key) = &self.key {
+                let skip: std::collections::HashSet<String> = match &self.loras {
+                    Some(l) => l.folded.borrow().keys().map(|k| format!("model.{k}.weight")).collect(),
+                    None => Default::default(),
+                };
+                ensure_host_blocks(key, st, &list, dev, &skip)?;
             }
             self.streamed = Some(list);
             self.settled = true;

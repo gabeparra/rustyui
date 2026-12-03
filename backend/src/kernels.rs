@@ -1852,6 +1852,59 @@ fn upload_as<T: candle_core::cuda_backend::CudaDType + DeviceRepr>(src: UploadSr
     Ok(Tensor::from_storage(storage, shape, candle_core::op::BackpropOp::none(), false))
 }
 
+/// A tensor's bytes in page-locked host memory of their own, marked for `upload` (which then
+/// copies them back by DMA on the copy stream); unmarked when dropped
+pub struct PinnedBytes {
+    buf: PinnedHostSlice<u8>,
+    base: usize,
+    len: usize,
+}
+
+impl PinnedBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.base as *const u8, self.len) }
+    }
+}
+
+impl Drop for PinnedBytes {
+    fn drop(&mut self) {
+        unmark_pinned(self.base, self.base + self.len);
+        let _ = &self.buf;
+    }
+}
+
+/// `t`'s bytes (u8, bf16, f16 or f32, contiguous) copied from the card straight into new
+/// page-locked memory: one DMA, no pageable copy on the way
+pub fn download_pinned(t: &Tensor) -> Result<PinnedBytes> {
+    let d = cuda_dev(t)?;
+    let t = t.contiguous()?;
+    let len = t.elem_count() * t.dtype().size_in_bytes();
+    let stream = d.cuda_stream();
+    let mut buf = unsafe { stream.context().alloc_pinned::<u8>(len.max(1)) }.w()?;
+    let base = buf.as_mut_slice().w()?.as_ptr() as usize;
+    {
+        let (st, l) = t.storage_and_layout();
+        let off = contiguous(l, "t")?;
+        let g = on_gpu(&st)?;
+        let (src, _guard) = match g.dtype() {
+            DType::U8 => {
+                let (p, guard) = g.as_cuda_slice::<u8>()?.device_ptr(&stream);
+                (p + off as u64, guard)
+            }
+            DType::F16 => {
+                let (p, guard) = g.as_cuda_slice::<half::f16>()?.device_ptr(&stream);
+                (p + 2 * off as u64, guard)
+            }
+            _ => device_addr(&st, l, "t", &stream)?,
+        };
+        let dst = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, len) };
+        unsafe { drv::memcpy_dtoh_async(dst, src, stream.cu_stream()) }.w()?;
+    }
+    stream.synchronize().w()?;
+    mark_pinned(base, base + len);
+    Ok(PinnedBytes { buf, base, len })
+}
+
 thread_local! {
     /// host ranges (start, end) that are page-locked, for uploads (mark_pinned)
     static PINNED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(vec![]) };

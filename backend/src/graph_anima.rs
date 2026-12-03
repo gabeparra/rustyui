@@ -175,10 +175,9 @@ impl Engine {
         let scheduler = self.text_arg(inp, "scheduler")?;
         let denoise = self.float_arg(inp, "denoise")?;
         anyhow::ensure!(denoise >= 0.9999, "KSampler: denoise {denoise} on Anima (1 is implemented)");
-        let latent = match self.input(inp, "latent_image")? {
-            Val::Latent(z) => z,
-            _ => bail!("KSampler: latent_image is not a latent"),
-        };
+        let Val::Latent(lat) = self.input(inp, "latent_image")? else { bail!("KSampler: latent_image is not a latent") };
+        anyhow::ensure!(lat.mask.is_none(), "KSampler: a noise mask on Anima is not implemented yet");
+        let latent = lat.z.clone();
         // fix_empty_latent_channels: an empty latent takes the model's 16 channels and a time axis
         anyhow::ensure!(latent.abs()?.sum_all()?.to_scalar::<f32>()? == 0.0, "KSampler: only an empty latent is implemented for Anima");
         let (b, h, w) = match latent.rank() {
@@ -198,7 +197,8 @@ impl Engine {
         let neg_ctx = dit.context(&neg.qwen, &neg.t5)?;
         let disc = crate::sampling::Discrete::flow(SHIFT, 1.0);
         let sigmas = disc.schedule(&scheduler, steps, None)?;
-        let noise = Tensor::from_vec(rng::torch_randn_cpu(seed, b * 16 * h * w), (b, 16, 1, h, w), &dev)?;
+        let noise =
+            Tensor::from_vec(rng::prepare_noise(seed, 16 * h * w, b, lat.index.as_deref().map(|v| v.as_slice()))?, (b, 16, 1, h, w), &dev)?;
         // CONST.noise_scaling: sigma * (1.0 * noise) + (1.0 - sigma) * latent_image, on the card
         let s0 = Tensor::new(sigmas[0], &dev)?;
         let one_minus = (Tensor::new(1f32, &dev)? - &s0)?;
@@ -224,7 +224,7 @@ impl Engine {
         let secs = t.elapsed().as_secs_f64();
         self.timings.push((format!("sample Anima {steps} steps ({:.2} s/step)", secs / steps as f64), secs));
         self.vram();
-        Ok(Val::Latent(out))
+        Ok(Val::Latent(lat.with(out)))
     }
 
     /// VAEDecode of a (1, 16, 1, h, w) latent with the Wan 2.1 VAE: (1, 3, 8h, 8w) f32

@@ -220,7 +220,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `KSampler`, `KSamplerAdvanced` | samplers `euler`, `euler_ancestral`, `euler_ancestral_cfg_pp`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_2m_sde_gpu`, `er_sde`; schedulers `simple`, `normal`, `karras`, `sgm_uniform`, `beta`; denoise below 1; the advanced node's start and end steps, noise off and leftover noise, for passes that hand a latent on |
 | `LatentUpscale`, `LatentUpscaleBy` | `nearest-exact`, `bilinear`, `bicubic` (torch's CPU kernel, bit for bit) |
 | `LatentFlip`, `LatentRotate`, `LatentCrop`, `LatentBlend`, `LatentAdd`, `LatentSubtract`, `LatentMultiply` | a noise mask passes through unchanged, as in ComfyUI; a second latent of another size is resized as ComfyUI resizes it (bicubic for `LatentBlend`, bilinear for `LatentAdd` and `LatentSubtract`, centre crop) |
-| `RepeatLatentBatch` | a batch of copies, e.g. img2img variations from one picture. Not yet: `LatentFromBatch` and `LatentBatch`, whose batch_index picks each latent's noise |
+| `RepeatLatentBatch`, `LatentFromBatch`, `LatentBatch`, `BatchLatentsNode`, `LatentBatchSeedBehavior` | batches of latents: copies (e.g. img2img variations from one picture), a slice of a batch, latents joined into one batch (later ones resized to the first's size as ComfyUI resizes them), and each latent's `batch_index`, which picks its noise from the seed as ComfyUI's `prepare_noise` does, so a latent taken from a batch renders as it did in the batch |
 | `LoadImage`, `LoadImageMask`, `SetLatentNoiseMask`, `VAEEncodeForInpaint`, `ImagePadForOutpaint` | img2img, inpainting and outpainting (the padded picture's feathered mask into either masked encode) |
 | `UpscaleModelLoader`, `ImageUpscaleWithModel` | tiled 512 px with 32 px of overlap, as `comfy.utils.tiled_scale` |
 | `ImageScale`, `ImageScaleBy`, `ImageScaleToTotalPixels` | `lanczos`, `bilinear`, `bicubic` |
@@ -571,7 +571,7 @@ a cold run that differs only through this order apart from real differences.
 
 | Piece | How rustyui runs it |
 |---|---|
-| Seeds | The starting latent is PyTorch's CPU `randn` (MT19937 and the AVX2 Box-Muller over blocks of 16), bit-identical. Ancestral noise is PyTorch's CUDA `randn`, drawn by cuRAND's own device code in torch's launch layout. `dpmpp_2m_sde` uses torchsde's Brownian tree as ComfyUI builds it |
+| Seeds | The starting latent is PyTorch's CPU `randn` (MT19937 and the AVX2 Box-Muller over blocks of 16), bit-identical, with a latent's `batch_index` drawn one latent at a time as `prepare_noise` draws it. Ancestral noise is PyTorch's CUDA `randn`, drawn by cuRAND's own device code in torch's launch layout. `dpmpp_2m_sde` uses torchsde's Brownian tree as ComfyUI builds it |
 | Prompts | ComfyUI's tokenizer rules: weights against the empty prompt, `embedding:name` only after whitespace, 77-token chunks that never split a short group, CLIP-L padded with EOS and CLIP-G with 0 |
 | Text encoders | f16 weights, f32 maths on torch's kernels, the penultimate layer without the final norm, G's projected EOS state as the pooled vector |
 | UNet | f16, with torch's GroupNorm, LayerNorm and SiLU, cuDNN convolutions planned as torch plans them, FlashAttention-2 |
@@ -774,8 +774,7 @@ Next:
 
 - [ ] Anima's LoRAs on the text encoder, denoise below 1 and batches
 - [ ] more of ComfyUI's core nodes and of the common node packs, each checked against ComfyUI
-      ([#12](https://github.com/gabeparra/rustyui/issues/12)), next `LatentFromBatch` and
-      `LatentBatch`, whose `batch_index` picks each latent's noise
+      ([#12](https://github.com/gabeparra/rustyui/issues/12))
 - [ ] LTX-2.3: the fp8 DiT with LoRAs matching a repeatable ComfyUI setup
       ([#8](https://github.com/gabeparra/rustyui/issues/8))
 - [ ] LTX-2.3: the DiT blocks that stay on the card replayed as CUDA graphs, as ComfyUI 0.39 does,

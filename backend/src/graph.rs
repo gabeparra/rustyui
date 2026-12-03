@@ -77,16 +77,37 @@ struct LoadedUnet {
     controlnets: Vec<(PathBuf, ControlNet)>,
 }
 
+/// ComfyUI's LATENT dict for SDXL and Anima: the samples, and what a node's `samples.copy()`
+/// carries along with them. `mask` is SetLatentNoiseMask's noise_mask, (b, 1, h, w) at the
+/// picture's size, f32. `index` is the batch_index of LatentFromBatch and its kind: which of the
+/// seed's noise draws each latent of the batch takes (prepare_noise), None for the plain draw of
+/// the whole batch.
+#[derive(Clone)]
+struct Latent {
+    z: Tensor,
+    mask: Option<Tensor>,
+    index: Option<Rc<Vec<i64>>>,
+}
+
+impl Latent {
+    /// a new dict holding only samples (EmptyLatentImage, VAEEncode)
+    fn new(z: Tensor) -> Self {
+        Latent { z, mask: None, index: None }
+    }
+
+    /// this dict copied with other samples, as most latent nodes and the samplers make theirs
+    fn with(&self, z: Tensor) -> Self {
+        Latent { z, mask: self.mask.clone(), index: self.index.clone() }
+    }
+}
+
 #[derive(Clone)]
 enum Val {
     Model(Rc<Stack>),
     Clip(Rc<Stack>, i64),
     Vae(PathBuf),
     Cond(Rc<Vec<Cond>>),
-    Latent(Tensor),
-    /// a LATENT with a noise_mask (SetLatentNoiseMask's): the samples and the mask, (b, 1, h, w)
-    /// at the picture's size, f32; KSampler keeps it in its output as ComfyUI's dict copy does
-    MaskedLatent(Tensor, Tensor),
+    Latent(Latent),
     /// (b, 3, h, w) f32 in [0, 1], ComfyUI's IMAGE (a video's frames are its batch)
     Image(Tensor),
     UpscaleModel(PathBuf),
@@ -242,10 +263,11 @@ fn dump_val(key: &str, v: &Val, d: &mut HashMap<String, Tensor>) -> Result<()> {
         Ok(())
     };
     match v {
-        Val::Latent(t) => put(format!("{key}.samples"), t)?,
-        Val::MaskedLatent(t, m) => {
-            put(format!("{key}.samples"), t)?;
-            put(format!("{key}.noise_mask"), m)?;
+        Val::Latent(l) => {
+            put(format!("{key}.samples"), &l.z)?;
+            if let Some(m) = &l.mask {
+                put(format!("{key}.noise_mask"), m)?;
+            }
         }
         Val::Image(t) => put(key.to_string(), &t.permute((0, 2, 3, 1))?.contiguous()?)?,
         Val::Mask(t) => put(key.to_string(), t)?,
@@ -778,36 +800,27 @@ impl Engine {
                 let w = self.int_arg(inp, "width")?;
                 let h = self.int_arg(inp, "height")?;
                 let b = self.int_arg(inp, "batch_size")?;
-                vec![Val::Latent(Tensor::zeros((b, 4, h / 8, w / 8), DType::F32, &self.dev)?)]
+                vec![Val::Latent(Latent::new(Tensor::zeros((b, 4, h / 8, w / 8), DType::F32, &self.dev)?))]
             }
             "KSampler" if matches!(self.input(inp, "model")?, Val::AnimaModel(_)) => vec![self.anima_ksampler(inp)?],
             "KSamplerAdvanced" if matches!(self.input(inp, "model")?, Val::AnimaModel(_)) => {
                 bail!("KSamplerAdvanced: an Anima model is not implemented yet (KSampler is)")
             }
-            "KSampler" | "KSamplerAdvanced" => {
-                let (z, mask) = self.ksampler(inp, class == "KSamplerAdvanced")?;
-                vec![match mask {
-                    Some(m) => Val::MaskedLatent(z, m),
-                    None => Val::Latent(z),
-                }]
-            }
+            "KSampler" | "KSamplerAdvanced" => vec![Val::Latent(self.ksampler(inp, class == "KSamplerAdvanced")?)],
             "VAEDecode" if matches!(self.input(inp, "samples")?, Val::LtxLatent(_)) => {
                 let Val::LtxLatent(l) = self.input(inp, "samples")? else { unreachable!() };
                 let Val::Vae(path) = self.input(inp, "vae")? else { bail!("VAEDecode: not a vae") };
                 vec![self.ltx_decode(&l, &path)?]
             }
-            "VAEDecode" if matches!(self.input(inp, "samples")?, Val::Latent(ref z) if z.rank() == 5) => {
-                let Val::Latent(z) = self.input(inp, "samples")? else { unreachable!() };
+            "VAEDecode" if matches!(self.input(inp, "samples")?, Val::Latent(ref l) if l.z.rank() == 5) => {
+                let Val::Latent(l) = self.input(inp, "samples")? else { unreachable!() };
                 let Val::Vae(path) = self.input(inp, "vae")? else { bail!("VAEDecode: not a vae") };
-                vec![Val::Image(self.wan_decode(&z, &path)?)]
+                vec![Val::Image(self.wan_decode(&l.z, &path)?)]
             }
             "VAEDecode" => {
-                let z = match self.input(inp, "samples")? {
-                    Val::Latent(z) | Val::MaskedLatent(z, _) => z,
-                    _ => bail!("VAEDecode: not a latent"),
-                };
+                let Val::Latent(l) = self.input(inp, "samples")? else { bail!("VAEDecode: not a latent") };
                 let Val::Vae(path) = self.input(inp, "vae")? else { bail!("VAEDecode: not a vae") };
-                vec![Val::Image(self.vae_decode(&z, &path)?)]
+                vec![Val::Image(self.vae_decode(&l.z, &path)?)]
             }
             "UpscaleModelLoader" => {
                 let name = self.text_arg(inp, "model_name")?;
@@ -882,7 +895,7 @@ impl Engine {
                 let Val::Vae(path) = self.input(inp, "vae")? else { bail!("VAEEncode: not a vae") };
                 // a picture ComfyUI holds as NHWC memory keeps the encoder's residual stream channels-last
                 let nhwc = self.image_nhwc(inp, "pixels")?;
-                vec![Val::Latent(self.vae_encode(&img, nhwc, &path)?)]
+                vec![Val::Latent(Latent::new(self.vae_encode(&img, nhwc, &path)?))]
             }
             "SaveImage" => {
                 let prefix = self.text_arg(inp, "filename_prefix")?;
@@ -1031,7 +1044,7 @@ impl Engine {
     /// KSampler, or with `advanced` KSamplerAdvanced (nodes.py): the same common_ksampler with its
     /// noise left out (add_noise "disable"), its schedule cut to start_at_step..end_at_step, and
     /// the last sigma kept rather than set to 0 (return_with_leftover_noise "enable")
-    fn ksampler(&mut self, inp: &serde_json::Map<String, Value>, advanced: bool) -> Result<(Tensor, Option<Tensor>)> {
+    fn ksampler(&mut self, inp: &serde_json::Map<String, Value>, advanced: bool) -> Result<Latent> {
         // each widget its literal or what it is linked to (a primitive, a seed node)
         let seed_name = if advanced { "noise_seed" } else { "seed" };
         let seed = self.arg(inp, seed_name)?.as_u64().with_context(|| format!("{seed_name} is not a whole number"))?;
@@ -1057,13 +1070,10 @@ impl Engine {
         let denoise = if inp.contains_key("denoise") { self.float_arg(inp, "denoise")? } else { 1.0 };
         let Val::Cond(pos) = self.input(inp, "positive")? else { bail!("KSampler: positive is not conditioning") };
         let Val::Cond(neg) = self.input(inp, "negative")? else { bail!("KSampler: negative is not conditioning") };
-        let (latent, noise_mask) = match self.input(inp, "latent_image")? {
-            Val::Latent(z) => (z, None),
-            Val::MaskedLatent(z, m) => (z, Some(m)),
-            _ => bail!("KSampler: latent_image is not a latent"),
-        };
+        let Val::Latent(latent) = self.input(inp, "latent_image")? else { bail!("KSampler: latent_image is not a latent") };
         let Val::Model(m) = self.input(inp, "model")? else { bail!("KSampler: model is not a model") };
-        // common_ksampler leaves the noise mask on the CPU for prepare_mask
+        // common_ksampler leaves the noise mask on the CPU for prepare_mask, and takes the noise
+        // from the latent's batch_index when it has one
         let spec = SampleSpec {
             model: &m,
             seed,
@@ -1074,11 +1084,13 @@ impl Engine {
             denoise,
             pos: &pos,
             neg: &neg,
-            mask: noise_mask.as_ref().map(|t| (t, false)),
+            mask: latent.mask.as_ref().map(|t| (t, false)),
+            noise_index: latent.index.as_deref().map(|v| v.as_slice()),
             range,
         };
-        let (out, _) = self.sample_sdxl(&spec, &latent)?;
-        Ok((out, noise_mask))
+        let (out, _) = self.sample_sdxl(&spec, &latent.z)?;
+        // out = latent.copy(): the noise mask and the batch_index go on with the samples
+        Ok(latent.with(out))
     }
 
     /// common_ksampler from the model on: the schedule, the noise from the seed, CFGGuider's
@@ -1201,7 +1213,7 @@ impl Engine {
         let noise = if r.disable_noise {
             Tensor::zeros((b, c, h, w), DType::F32, &self.dev)?
         } else {
-            Tensor::from_vec(rng::torch_randn_cpu(seed, b * c * h * w), (b, c, h, w), &self.dev)?
+            Tensor::from_vec(rng::prepare_noise(seed, c * h * w, b, s.noise_index)?, (b, c, h, w), &self.dev)?
         };
         let nonzero = latent.abs()?.sum_all()?.to_scalar::<f32>()? > 0.0;
         let latent_in = if nonzero { latent.affine(SDXL_SCALE, 0.0)? } else { latent.clone() };
@@ -1555,6 +1567,8 @@ struct SampleSpec<'a> {
     pos: &'a Rc<Vec<Cond>>,
     neg: &'a Rc<Vec<Cond>>,
     mask: Option<(&'a Tensor, bool)>,
+    /// the latent's batch_index, for prepare_noise
+    noise_index: Option<&'a [i64]>,
     range: StepRange,
 }
 
@@ -2115,8 +2129,8 @@ impl Denoise for MultiCondDenoiser<'_> {
 fn val_bytes(v: &Val) -> usize {
     let t = |t: &Tensor| t.elem_count() * t.dtype().size_in_bytes();
     match v {
-        Val::Latent(x) | Val::Image(x) | Val::Mask(x) => t(x),
-        Val::MaskedLatent(x, m) => t(x) + t(m),
+        Val::Image(x) | Val::Mask(x) => t(x),
+        Val::Latent(l) => t(&l.z) + l.mask.as_ref().map_or(0, t),
         Val::Video(v) => v.bytes(),
         Val::Audio(a) => t(&a.waveform),
         Val::LtxLatent(l) => l.bytes(),

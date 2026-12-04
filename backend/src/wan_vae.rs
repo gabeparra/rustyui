@@ -1,5 +1,5 @@
-//! The Wan 2.1 VAE (`qwen_image_vae.safetensors`, Anima's and Krea2's) decoding one picture, as
-//! ComfyUI's comfy/ldm/wan/vae.py runs it in bf16. A one-frame latent takes no feature cache, so
+//! The Wan 2.1 VAE (`qwen_image_vae.safetensors`, Anima's and Krea2's) decoding pictures (one frame
+//! each), as ComfyUI's comfy/ldm/wan/vae.py runs it in bf16. A one-frame latent takes no feature cache, so
 //! every CausalConv3d takes its fast path: comfy.ops' "causal_zero" autopad keeps the weight's last
 //! time tap, and F.conv3d runs that 1x3x3 (or 1x1x1) kernel on the (1, C, 1, H, W) frame with zero
 //! spatial padding, through cuDNN's 3D convolution, the bias added after in bf16. The upsamples'
@@ -72,7 +72,12 @@ impl ResBlock {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.conv1.forward(&kernels::wan_rms_norm(x, &self.norm1, true)?)?;
+        self.forward_as(x, false)
+    }
+
+    /// `forward` on an input ComfyUI holds channels-last, whose first norm torch sums in that order
+    fn forward_as(&self, x: &Tensor, channels_last: bool) -> Result<Tensor> {
+        let h = self.conv1.forward(&kernels::wan_rms_norm_as(x, &self.norm1, true, channels_last)?)?;
         let h = self.conv2.forward(&kernels::wan_rms_norm(&h, &self.norm2, true)?)?;
         let s = match &self.shortcut {
             Some(c) => c.forward(x)?,
@@ -162,12 +167,14 @@ impl WanDecoder {
         })
     }
 
-    /// WanVAE.decode of a (1, 16, 1, h, w) latent, already through Wan21's process_out, as ComfyUI's
-    /// VAE.decode hands it over (in bf16) -> (1, 3, 1, 8h, 8w) bf16, before process_output
+    /// WanVAE.decode of a (b, 16, 1, h, w) latent, already through Wan21's process_out, as ComfyUI's
+    /// VAE.decode hands it over (in bf16) -> (b, 3, 1, 8h, 8w) bf16, before process_output. The
+    /// pictures go through as one batch, as ComfyUI's do: at some sizes cuDNN computes a batch of
+    /// two differently from two batches of one (640x640, for one).
     pub fn decode_raw(&self, z: &Tensor, mut stage: impl FnMut(&str, &Tensor)) -> Result<Tensor> {
-        let (b, _, t, _, _) = z.dims5()?;
-        if b != 1 || t != 1 {
-            bail!("the Wan VAE decodes one picture so far, not {b}x{t} frames");
+        let (_, _, t, _, _) = z.dims5()?;
+        if t != 1 {
+            bail!("the Wan VAE decodes pictures so far, not {t} frames");
         }
         let z = z.to_dtype(DType::BF16)?;
         let x = self.conv2.forward(&z)?;
@@ -175,8 +182,13 @@ impl WanDecoder {
         let x = self.conv1.forward(&x)?;
         stage("conv1", &x);
         let x = self.middle.0.forward(&x)?;
+        stage("mid0", &x);
         let x = self.middle.1.forward(&x)?;
-        let mut x = self.middle.2.forward(&x)?;
+        stage("mid1", &x);
+        // the attention's output reaches the next block channels-last in ComfyUI once there is more
+        // than one picture (its x + identity takes the layout of the projection's channels-last
+        // output), and torch sums that block's first norm along the channels in memory
+        let mut x = self.middle.2.forward_as(&x, z.dim(0)? > 1)?;
         stage("middle", &x);
         for (i, up) in self.ups.iter().enumerate() {
             x = match up {
@@ -195,7 +207,7 @@ impl WanDecoder {
         Ok(x)
     }
 
-    /// The picture in [0, 1], (1, 3, 8h, 8w) f32: decode_raw, then process_output
+    /// The pictures in [0, 1], (b, 3, 8h, 8w) f32: decode_raw, then process_output
     /// (image.add_(1.0).div_(2.0).clamp_(0.0, 1.0)) on its f32 copy
     pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
         crate::profile::scope("vae");
@@ -239,6 +251,23 @@ pub fn debug_decode(vae: &Path, reference: &Path, dev: &Device) -> Result<()> {
         println!("{name:8} {report}");
     };
     let out = dec.decode_raw(&z, |name, t| check(name, t))?;
+    // the middle's last residual block op by op, each on ComfyUI's input to it (a reference with
+    // its residual layers kept as m2.r0 .. m2.r6: norm, SiLU, conv, norm, SiLU, dropout, conv)
+    if let (Ok(x), Ok(r1), Ok(r2), Ok(r5)) =
+        (refs.load("mid1", dev), refs.load("m2.r1", dev), refs.load("m2.r2", dev), refs.load("m2.r5", dev))
+    {
+        let rb = &dec.middle.2;
+        let cl = x.dim(0)? > 1;
+        check("m2.r0", &kernels::wan_rms_norm_as(&x, &rb.norm1, false, cl)?);
+        check("m2.r1", &kernels::wan_rms_norm_as(&x, &rb.norm1, true, cl)?);
+        check("m2.r2", &rb.conv1.forward(&r1)?);
+        check("m2.r4", &kernels::wan_rms_norm(&r2, &rb.norm2, true)?);
+        let c2 = rb.conv2.forward(&r5)?;
+        check("m2.r6", &c2);
+        if let Ok(r6) = refs.load("m2.r6", dev) {
+            check("middle", &(r6 + &x)?);
+        }
+    }
     let pic = out.to_dtype(DType::F32)?;
     let pic = pic.affine(1.0, 1.0)?.broadcast_div(&Tensor::new(2f32, pic.device())?)?.clamp(0f32, 1f32)?;
     check("image", &pic);

@@ -2613,6 +2613,42 @@ fn torch_reduce_config(outer: usize, r: usize, inner: usize) -> Result<(usize, b
     Ok((bh, split, ctas))
 }
 
+/// The L2 norm over dim 1 of a contiguous bf16 (outer, R, ...) tensor, keeping that dimension as
+/// size 1, summed as torch's gpu_reduce_kernel sums it when dim 1 is the fastest-moving one in
+/// memory (ops.cu's torch_norm_inner_bf16). That kernel replays one warp an output, the
+/// configuration setReduceConfig makes for R from 128 up (a multiple of 4) and at least 16 outputs;
+/// other shapes are refused.
+fn torch_norm_inner(x: &Tensor) -> Result<Tensor> {
+    let dims = x.dims().to_vec();
+    let (outer, r) = (dims[0], dims[1]);
+    let inner: usize = dims[2..].iter().product();
+    let outputs = outer * inner;
+    // vectorize_input (dim0 = R / 4), then set_block_dimension with 512 threads at most: one warp
+    // wide, and too few values a thread (R / 32) to split the input across warps
+    let last_pow2 = |n: usize| -> usize { 1usize << (usize::BITS - 1 - n.max(1).leading_zeros()) };
+    let (d0, d1) = ((r / 4).min(512), outputs.min(512));
+    let (d0, d1) = (if d0 < 512 { last_pow2(d0) } else { 512 }, if d1 < 512 { last_pow2(d1) } else { 512 });
+    let bh = d1.min(512 / d0.min(32));
+    let bw = d0.min(512 / bh);
+    if r < 128 || !r.is_multiple_of(4) || bw != 32 || r.div_ceil(32) >= (bh * 16).min(256) {
+        candle_core::bail!("torch_norm_inner: {dims:?} takes a reduction configuration not implemented here");
+    }
+    let a = cuda_dev(x)?;
+    let (xg, xl) = x.storage_and_layout();
+    let xv = on_gpu(&xg)?.as_cuda_slice::<half::bf16>()?.slice(contiguous(xl, "x")?..);
+    let y = unsafe { a.alloc::<half::bf16>(outputs)? };
+    let func = a.get_or_load_custom_func("torch_norm_inner_bf16", "rustyui_ops", PTX)?;
+    let (oi, ri, ii) = (outer as i64, r as i32, inner as i64);
+    let mut b = func.builder();
+    b.arg(&xv).arg(&y).arg(&oi).arg(&ri).arg(&ii);
+    unsafe { b.launch(LaunchConfig::for_num_elems(outputs as u32)) }.w()?;
+    drop(xv);
+    drop(xg);
+    let mut out = dims;
+    out[1] = 1;
+    Ok(new_tensor(y, &a, &out))
+}
+
 /// One pass of ops.cu's torch_mean_dim1 over dim `dim` of a contiguous bf16 or f32 tensor (mode
 /// 0 the mean, 1 PixelNorm's root); the result keeps that dimension, as size 1
 fn torch_mean_launch(x: &Tensor, dim: usize, mode: i32) -> Result<Tensor> {
@@ -2784,11 +2820,18 @@ pub fn ltx_pixel_norm(x: &Tensor, silu: bool) -> Result<Tensor> {
 /// (N, C, ...) as torch runs it in bf16: the L2 norm over C summed in torch's order, then each op
 /// rounded to bf16 in turn; then nn.SiLU of that when `silu` (ops.cu). `gamma` holds C values.
 pub fn wan_rms_norm(x: &Tensor, gamma: &Tensor, silu: bool) -> Result<Tensor> {
+    wan_rms_norm_as(x, gamma, silu, false)
+}
+
+/// `wan_rms_norm` with `channels_last`: the norm summed as torch sums it over a tensor whose
+/// channels are its fastest-moving dimension in memory (torch_norm_inner); the rest is the same
+/// element by element
+pub fn wan_rms_norm_as(x: &Tensor, gamma: &Tensor, silu: bool, channels_last: bool) -> Result<Tensor> {
     if x.dtype() != DType::BF16 || gamma.dtype() != DType::BF16 || x.rank() < 3 || gamma.elem_count() != x.dim(1)? {
         candle_core::bail!("wan_rms_norm: x {:?} {:?}, gamma {:?} {:?}", x.dims(), x.dtype(), gamma.dims(), gamma.dtype());
     }
     let xc = x.contiguous()?;
-    let norm = torch_mean_launch(&xc, 1, 2)?;
+    let norm = if channels_last { torch_norm_inner(&xc)? } else { torch_mean_launch(&xc, 1, 2)? };
     let gamma = gamma.flatten_all()?.contiguous()?;
     let (n, c) = (xc.elem_count(), xc.dim(1)?);
     let inner = (n / xc.dim(0)? / c) as i64;

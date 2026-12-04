@@ -1,10 +1,13 @@
-# The Wan 2.1 VAE (qwen_image_vae.safetensors, Anima's and Krea2's) decoding one picture inside
-# ComfyUI, started as the server starts (main.py): a seeded latent through Wan21's process_out, then
-# VAELoader and VAEDecode as the server runs them, with every stage's output kept (WanVAE.conv2, the
-# decoder's conv1, its middle, each upsample layer, the head conv) and the image, laid out
-# (1, 3, 1, H, W) as the decoder gives it. Also which SDPA backend torch picks for the middle
-# attention, in ComfyUI's priority. Checked by `rustyui-backend debug-wan-vae VAE OUT`.
+# The Wan 2.1 VAE (qwen_image_vae.safetensors, Anima's and Krea2's) decoding inside ComfyUI, started
+# as the server starts (main.py): a seeded latent through Wan21's process_out, then VAELoader and
+# VAEDecode as the server runs them, with every stage's output kept (WanVAE.conv2, the decoder's
+# conv1, its middle's three blocks, the last one's residual layers as m2.r0 .. m2.r6, each upsample
+# layer, the head conv) and the image, laid out (B, 3, 1, H, W) as the decoder gives it. Also which
+# SDPA backend torch picks for the middle attention, in ComfyUI's priority. Checked by
+# `rustyui-backend debug-wan-vae VAE OUT`.
 #   python wan_vae_ref.py OUT.safetensors [HEIGHT WIDTH [SEED]]
+# LATENT=CAPTURE.safetensors:KEY decodes a captured latent instead (a sampler's samples from
+# graph_nodes_ref.py, a batch of pictures too); VAE=NAME another file than qwen_image_vae.
 import sys, os
 
 OUT = sys.argv[1]
@@ -27,13 +30,21 @@ def keep(name, x):
     t[name] = x.detach().cpu().contiguous().clone()
 
 
-vae = nodes.VAELoader().load_vae("qwen_image_vae.safetensors")[0]
-g = torch.Generator().manual_seed(SEED)
-z = comfy.latent_formats.Wan21().process_out(torch.randn((1, 16, 1, H // 8, W // 8), generator=g))
+vae = nodes.VAELoader().load_vae(os.environ.get("VAE", "qwen_image_vae.safetensors"))[0]
+if os.environ.get("LATENT"):
+    from safetensors import safe_open
+    cap, key = os.environ["LATENT"].rsplit(":", 1)
+    z = safe_open(cap, "pt").get_tensor(key)
+    H, W = z.shape[-2] * 8, z.shape[-1] * 8
+else:
+    g = torch.Generator().manual_seed(SEED)
+    z = comfy.latent_formats.Wan21().process_out(torch.randn((1, 16, 1, H // 8, W // 8), generator=g))
 keep("latent", z)
 m = vae.first_stage_model
-hooks = [(m.conv2, "conv2"), (m.decoder.conv1, "conv1"), (m.decoder.middle[2], "middle"), (m.decoder.head[2], "head")]
+hooks = [(m.conv2, "conv2"), (m.decoder.conv1, "conv1"), (m.decoder.middle[0], "mid0"), (m.decoder.middle[1], "mid1"),
+         (m.decoder.middle[2], "middle"), (m.decoder.head[2], "head")]
 hooks += [(u, f"up{i}") for i, u in enumerate(m.decoder.upsamples)]
+hooks += [(layer, f"m2.r{i}") for i, layer in enumerate(m.decoder.middle[2].residual)]
 for mod, name in hooks:
     mod.register_forward_hook(lambda mod, args, out, name=name: keep(name, out))
 

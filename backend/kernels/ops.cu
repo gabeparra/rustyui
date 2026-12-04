@@ -794,6 +794,36 @@ __device__ void torch_mean_dim1(const T *x, T *y, long outer, int R, long inner,
     }
 }
 
+// The L2 norm over dim 1 of a contiguous (outer, R, inner) bf16 tensor as torch's gpu_reduce_kernel
+// sums it when that dimension is the fastest-moving one in memory, as in a channels-last tensor
+// (Reduce.cuh's "vectorize along input" case: R at least 128 and a multiple of 4, one warp of 32
+// lanes an output). Lane l loads the vectors of 4 values l, l + 32, ... into 4 accumulators
+// (NormTwoOps' acc + v * v, one fused multiply-add) and combines them in order; block_x_reduce's
+// shuffles then add lane l + offset into lane l for offset 16, 8, 4, 2, 1; the root of lane 0's
+// sum is rounded to bf16. One thread here an output, replaying the warp.
+extern "C" __global__ void torch_norm_inner_bf16(const __nv_bfloat16 *x, __nv_bfloat16 *y, long outer, int R, long inner) {
+    const long o = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= outer * inner) return;
+    const long b = o / inner, p = o - b * inner;
+    const __nv_bfloat16 *row = x + b * R * inner + p;
+    const int nvec = R / 4;
+    float lane[32];
+    for (int l = 0; l < 32; l++) {
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int v = l; v < nvec; v += 32) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float t = __bfloat162float(row[(long)(4 * v + i) * inner]);
+                acc[i] = __fmaf_rn(t, t, acc[i]);
+            }
+        }
+        lane[l] = ((acc[0] + acc[1]) + acc[2]) + acc[3];
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        for (int l = 0; l < off; l++) lane[l] = lane[l] + lane[l + off];
+    y[o] = __float2bfloat16_rn(sqrtf(lane[0]));
+}
+
 extern "C" __global__ void torch_mean_dim1_bf16(const __nv_bfloat16 *x, __nv_bfloat16 *y, long outer, int R, long inner, int bh, int split,
                                                 int ctas, float factor, int mode) {
     torch_mean_dim1(x, y, outer, R, inner, bh, split, ctas, factor, mode);

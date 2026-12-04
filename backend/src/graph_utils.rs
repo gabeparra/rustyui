@@ -70,8 +70,16 @@ fn read_rgba(path: &std::path::Path) -> Result<(Vec<u8>, usize, usize)> {
 /// on the CPU, where its latents live: "center" crops to the new aspect first; "nearest-exact"
 /// picks min(floor((i + 0.5) * scale), n - 1), the product a double rounded to float as torch's
 /// floorf takes it, scale in / out in float; "bilinear" and "bicubic" are torch's CPU F.interpolate
-/// (torchcpu). The other methods (area, bislerp) are refused for now.
+/// (torchcpu). The other methods (area, bislerp) are refused for now. A (b, c, t, h, w) latent
+/// (Anima's) has its frames moved into the batch, each scaled as a picture, and moved back.
 pub(super) fn latent_upscale(z: &Tensor, width: usize, height: usize, method: &str, crop: &str) -> Result<Tensor> {
+    if z.rank() == 5 {
+        let (b, c, t, h, w) = z.dims5()?;
+        let flat = z.permute((0, 2, 1, 3, 4))?.contiguous()?.reshape((b * t, c, h, w))?;
+        let out = latent_upscale(&flat, width, height, method, crop)?;
+        let (_, _, oh, ow) = out.dims4()?;
+        return Ok(out.reshape((b, t, c, oh, ow))?.permute((0, 2, 1, 3, 4))?.contiguous()?);
+    }
     let (b, c, oh, ow) = z.dims4()?;
     anyhow::ensure!(width > 0 && height > 0, "cannot upscale a latent to {width}x{height}");
     let s = match crop {
@@ -203,7 +211,7 @@ impl Engine {
                 // then common_upscale to width // 8 x height // 8
                 // samples.copy(): the noise mask stays as it is (the sampler stretches it to the new
                 // size), and so does the batch_index
-                let Val::Latent(l) = self.input(inp, "samples")? else { bail!("LatentUpscale: samples is not an SDXL latent") };
+                let Val::Latent(l) = self.input(inp, "samples")? else { bail!("LatentUpscale: samples is not an SDXL or Anima latent") };
                 let z = l.z.clone();
                 let wrap = |z: Tensor| Val::Latent(l.with(z));
                 let (method, crop) = (self.text_arg(inp, "upscale_method")?, self.text_arg(inp, "crop")?);
@@ -211,7 +219,7 @@ impl Engine {
                 if w == 0 && h == 0 {
                     vec![wrap(z)]
                 } else {
-                    let (zh, zw) = (z.dim(2)?, z.dim(3)?);
+                    let (zh, zw) = (z.dim(z.rank() - 2)?, z.dim(z.rank() - 1)?);
                     if w == 0 {
                         h = h.max(64);
                         w = py_round(zw as f64 * h as f64 / zh as f64).max(64);
@@ -226,10 +234,10 @@ impl Engine {
             }
             "LatentUpscaleBy" => {
                 // nodes.py: each side round(side * scale_by), common_upscale without a crop
-                let Val::Latent(l) = self.input(inp, "samples")? else { bail!("LatentUpscaleBy: samples is not an SDXL latent") };
+                let Val::Latent(l) = self.input(inp, "samples")? else { bail!("LatentUpscaleBy: samples is not an SDXL or Anima latent") };
                 let method = self.text_arg(inp, "upscale_method")?;
                 let by = self.float_arg(inp, "scale_by")?;
-                let (zh, zw) = (l.z.dim(2)?, l.z.dim(3)?);
+                let (zh, zw) = (l.z.dim(l.z.rank() - 2)?, l.z.dim(l.z.rank() - 1)?);
                 let up = latent_upscale(&l.z, py_round(zw as f64 * by), py_round(zh as f64 * by), &method, "disabled")?;
                 vec![Val::Latent(l.with(up))]
             }

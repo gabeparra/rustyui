@@ -25,6 +25,10 @@ All notable changes to rustyui are listed here. The format follows
 - `RepeatLatentBatch`, checked against ComfyUI.
 - `LatentFromBatch`, `LatentBatch`, `BatchLatentsNode` and `LatentBatchSeedBehavior` for SDXL, with the
   latent's `batch_index` picking each latent's noise as ComfyUI does, checked against ComfyUI.
+- Anima: batches of more than one picture, denoise below 1, `KSamplerAdvanced`, and a second pass
+  on an earlier Anima sampler's latent, with `LatentUpscale` and `LatentUpscaleBy` on Anima's
+  latents, checked against ComfyUI. The Wan VAE decodes a batch in the groups ComfyUI's memory
+  estimate makes, since at some sizes cuDNN gives a group of pictures other bits than one at a time.
 - `bicubic` in `LatentUpscale` and `LatentUpscaleBy`, and `LatentBlend` of two latent sizes, as torch's
   CPU kernel computes it.
 - `bicubic` in `ImageScale`, `ImageScaleBy` and `ImageScaleToTotalPixels`.

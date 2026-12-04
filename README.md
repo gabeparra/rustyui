@@ -46,7 +46,7 @@ capability 8.9, mostly an RTX 4090 and an RTX 4070 Ti SUPER); other setups are u
   [How it matches ComfyUI](#how-it-matches-comfyui), checked against ComfyUI as described there.
 - **Partial:** LTX-2.3 (`t2v` from the command line is silent; the published fp8 DiT with LoRAs
   runs but does not match ComfyUI, without them it does) and Anima (no LoRAs on the text encoder,
-  no denoise below 1, one picture a batch).
+  no picture encoded by the VAE, so no img2img or inpainting yet).
 - **Not there yet:** other model families (SD 1.5, SD3, Flux and so on), any node not listed, and
   anything that is not Linux and NVIDIA. See [Limitations and roadmap](#limitations-and-roadmap).
 - There are no release binaries; it is built from source. Expect rough edges and changes.
@@ -157,7 +157,7 @@ pass. Change `ckpt_name` and `lora_name` to files you have.
 | SAM 3 | Supported, as ComfyUI-RMBG's SAM3Segment |
 | RIFE 4.7 and 4.9 | Supported, as ComfyUI-Frame-Interpolation's RIFE VFI |
 | LTX-2.3 audio-video (distilled DiT, Gemma 3 text encoder, video and audio VAEs, latent upscalers) | In progress: the workflows below match ComfyUI, from the bf16 DiT or the fp8 one; the fp8 one with LoRAs does not yet |
-| Anima (DiT, Qwen3-0.6B text encoder, Wan 2.1 VAE) | Text to image, matching ComfyUI (see the Anima nodes below) |
+| Anima (DiT, Qwen3-0.6B text encoder, Wan 2.1 VAE) | Text to image, batches and two-pass (hires) graphs, matching ComfyUI (see the Anima nodes below) |
 | Gemma 3 instruct, GGUF | Optional, for the prompt writer only |
 
 Models are read from a folder laid out like ComfyUI's `models/`, by the names a graph uses:
@@ -269,13 +269,16 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 
 **Anima**
 
-`CLIPLoader` (Qwen3-0.6B), `UNETLoader`, `CLIPTextEncode`, `EmptyLatentImage`, `KSampler`
-(`euler` or `er_sde`; `simple` or `beta`), `VAELoader` and `VAEDecode` with the Wan 2.1 VAE. Checked
+`CLIPLoader` (Qwen3-0.6B), `UNETLoader`, `CLIPTextEncode`, `EmptyLatentImage`, `KSampler` and
+`KSamplerAdvanced` (`euler` or `er_sde`; `simple` or `beta`), `VAELoader` and `VAEDecode` with the
+Wan 2.1 VAE. Checked
 on an RTX 4090 against ComfyUI 0.39.0 with circlestone-labs' published `anima-base-v1.0`,
 `qwen_3_06b_base` and `qwen_image_vae` files and two fine-tunes, at 1024x1024, 832x1216 and
 1216x832, prompts of 1 to 121 tokens, CFG 3 to 4.5: every picture identical to ComfyUI's, and on
 the way the text encoder, the LLM adapter, every DiT block, each sampler step and the VAE decode
-(`debug-anima`). Not yet: LoRAs on the text encoder, denoise below 1, batches.
+(`debug-anima`). Batches, denoise below 1, `KSamplerAdvanced`'s step ranges and a second pass on
+the first's latent, scaled with `LatentUpscale` or `LatentUpscaleBy` or not, give ComfyUI's pictures
+too. Not yet: LoRAs on the text encoder, `VAEEncode` with the Wan VAE (img2img, inpainting).
 
 **Utilities**
 
@@ -772,7 +775,7 @@ download instructions for Intel MKL, Intel IPP ICV and PyAV's FFmpeg.
 
 Next:
 
-- [ ] Anima's LoRAs on the text encoder, denoise below 1 and batches
+- [ ] Anima: LoRAs on the text encoder, and `VAEEncode` with the Wan VAE (img2img and inpainting)
 - [ ] more of ComfyUI's core nodes and of the common node packs, each checked against ComfyUI
       ([#12](https://github.com/gabeparra/rustyui/issues/12))
 - [ ] LTX-2.3: the fp8 DiT with LoRAs matching a repeatable ComfyUI setup

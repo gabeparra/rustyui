@@ -802,10 +802,8 @@ impl Engine {
                 let b = self.int_arg(inp, "batch_size")?;
                 vec![Val::Latent(Latent::new(Tensor::zeros((b, 4, h / 8, w / 8), DType::F32, &self.dev)?))]
             }
-            "KSampler" if matches!(self.input(inp, "model")?, Val::AnimaModel(_)) => vec![self.anima_ksampler(inp)?],
-            "KSamplerAdvanced" if matches!(self.input(inp, "model")?, Val::AnimaModel(_)) => {
-                bail!("KSamplerAdvanced: an Anima model is not implemented yet (KSampler is)")
-            }
+            "KSampler" if matches!(self.input(inp, "model")?, Val::AnimaModel(_)) => vec![self.anima_ksampler(inp, false)?],
+            "KSamplerAdvanced" if matches!(self.input(inp, "model")?, Val::AnimaModel(_)) => vec![self.anima_ksampler(inp, true)?],
             "KSampler" | "KSamplerAdvanced" => vec![Val::Latent(self.ksampler(inp, class == "KSamplerAdvanced")?)],
             "VAEDecode" if matches!(self.input(inp, "samples")?, Val::LtxLatent(_)) => {
                 let Val::LtxLatent(l) = self.input(inp, "samples")? else { unreachable!() };
@@ -1041,6 +1039,25 @@ impl Engine {
         Ok(cond)
     }
 
+    /// KSamplerAdvanced's add_noise, start_at_step, end_at_step and return_with_leftover_noise, or
+    /// KSampler's whole schedule
+    pub(super) fn step_range(&mut self, inp: &serde_json::Map<String, Value>, advanced: bool) -> Result<StepRange> {
+        if !advanced {
+            return Ok(StepRange::default());
+        }
+        let choice = |e: &mut Self, name: &str, yes: &str, no: &str| -> Result<bool> {
+            let v = e.text_arg(inp, name)?;
+            anyhow::ensure!(v == yes || v == no, "KSamplerAdvanced: {name} {v:?}");
+            Ok(v == yes)
+        };
+        Ok(StepRange {
+            disable_noise: choice(self, "add_noise", "disable", "enable")?,
+            start: Some(self.int_arg(inp, "start_at_step")?),
+            last: Some(self.int_arg(inp, "end_at_step")?),
+            force_full_denoise: !choice(self, "return_with_leftover_noise", "enable", "disable")?,
+        })
+    }
+
     /// KSampler, or with `advanced` KSamplerAdvanced (nodes.py): the same common_ksampler with its
     /// noise left out (add_noise "disable"), its schedule cut to start_at_step..end_at_step, and
     /// the last sigma kept rather than set to 0 (return_with_leftover_noise "enable")
@@ -1048,21 +1065,7 @@ impl Engine {
         // each widget its literal or what it is linked to (a primitive, a seed node)
         let seed_name = if advanced { "noise_seed" } else { "seed" };
         let seed = self.arg(inp, seed_name)?.as_u64().with_context(|| format!("{seed_name} is not a whole number"))?;
-        let range = if advanced {
-            let choice = |e: &mut Self, name: &str, yes: &str, no: &str| -> Result<bool> {
-                let v = e.text_arg(inp, name)?;
-                anyhow::ensure!(v == yes || v == no, "KSamplerAdvanced: {name} {v:?}");
-                Ok(v == yes)
-            };
-            StepRange {
-                disable_noise: choice(self, "add_noise", "disable", "enable")?,
-                start: Some(self.int_arg(inp, "start_at_step")?),
-                last: Some(self.int_arg(inp, "end_at_step")?),
-                force_full_denoise: !choice(self, "return_with_leftover_noise", "enable", "disable")?,
-            }
-        } else {
-            StepRange::default()
-        };
+        let range = self.step_range(inp, advanced)?;
         let steps = self.int_arg(inp, "steps")?;
         let cfg = self.float_arg(inp, "cfg")?;
         let sampler = self.text_arg(inp, "sampler_name")?;
@@ -1127,30 +1130,22 @@ impl Engine {
         // the schedule where ComfyUI has the model's sigma table when it makes the sampler: on the
         // card once a sampler has loaded this checkpoint's model (Discrete::schedule)
         let card = self.sigmas_on_card.contains(&m.ckpt).then_some(&self.dev);
-        let mut sigmas = if denoise >= 0.9999 {
+        // KSampler.set_steps: full above 0.9999; at 0 or below no schedule, and CFGGuider.sample
+        // hands the latent back
+        let mut sigmas = if denoise > 0.9999 {
             disc.schedule(&scheduler, steps, card)?
+        } else if denoise <= 0.0 {
+            return Ok((latent.clone(), latent.clone()));
         } else {
             let total = (steps as f64 / denoise) as usize;
             let all = disc.schedule(&scheduler, total, card)?;
-            all[all.len() - (steps + 1)..].to_vec()
+            all[all.len().saturating_sub(steps + 1)..].to_vec()
         };
         // KSampler.sample's last_step and start_step (KSamplerAdvanced): the schedule cut, and a
         // start at or past its end hands the latent back as it came, before the model loads
         let r = s.range;
-        if let Some(last) = r.last {
-            if last < sigmas.len() - 1 {
-                sigmas.truncate(last + 1);
-                if r.force_full_denoise {
-                    *sigmas.last_mut().context("no sigmas")? = 0.0;
-                }
-            }
-        }
-        if let Some(start) = r.start {
-            if start < sigmas.len() - 1 {
-                sigmas.drain(..start);
-            } else {
-                return Ok((latent.clone(), latent.clone()));
-            }
+        if !r.cut(&mut sigmas)? {
+            return Ok((latent.clone(), latent.clone()));
         }
         let steps = sigmas.len() - 1;
         let all: Vec<&Cond> = pos.iter().chain(neg.iter()).collect();
@@ -1541,9 +1536,6 @@ fn same_hooks(a: &Option<Rc<HookGroup>>, b: &Option<Rc<HookGroup>>) -> bool {
     }
 }
 
-/// What one sampler run takes: KSampler's widgets, the model and prompts, and a noise mask with
-/// whether ComfyUI has it on the card when prepare_mask stretches it to the latent (Impact's
-/// samplers move it there first; common_ksampler leaves it on the CPU)
 /// What KSamplerAdvanced adds to KSampler (the default: none of it)
 #[derive(Clone, Copy, Default)]
 pub(crate) struct StepRange {
@@ -1556,6 +1548,32 @@ pub(crate) struct StepRange {
     force_full_denoise: bool,
 }
 
+impl StepRange {
+    /// KSampler.sample's last_step and start_step on the schedule; false when the start is at or
+    /// past its end, where ComfyUI hands the latent back as it came, before the model loads
+    fn cut(&self, sigmas: &mut Vec<f32>) -> Result<bool> {
+        if let Some(last) = self.last {
+            if last < sigmas.len() - 1 {
+                sigmas.truncate(last + 1);
+                if self.force_full_denoise {
+                    *sigmas.last_mut().context("no sigmas")? = 0.0;
+                }
+            }
+        }
+        if let Some(start) = self.start {
+            if start < sigmas.len() - 1 {
+                sigmas.drain(..start);
+            } else {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// What one sampler run takes: KSampler's widgets, the model and prompts, and a noise mask with
+/// whether ComfyUI has it on the card when prepare_mask stretches it to the latent (Impact's
+/// samplers move it there first; common_ksampler leaves it on the CPU)
 struct SampleSpec<'a> {
     model: &'a Stack,
     seed: u64,

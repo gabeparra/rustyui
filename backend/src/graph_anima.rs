@@ -1,11 +1,10 @@
 //! The Anima nodes, as a typical Anima graph uses them: CLIPLoader on Qwen3-0.6B, CLIPTextEncode on
-//! it, UNETLoader on an Anima checkpoint, KSampler with that model, VAEDecode of its latent through
-//! the Wan 2.1 VAE. What they compute lives in anima_tokens.rs, qwen3.rs, anima.rs and wan_vae.rs.
+//! it, UNETLoader on an Anima checkpoint, KSampler or KSamplerAdvanced with that model, VAEDecode of
+//! its latent through the Wan 2.1 VAE. What they compute lives in anima_tokens.rs, qwen3.rs, anima.rs
+//! and wan_vae.rs. debug-anima checks every stage against a capture from ComfyUI.
 //!
-//! Not yet: LoRAs on the text encoder, denoise below 1, latents other than an empty one, a batch of more than one
-//! picture, samplers other than euler and er_sde, schedulers other than simple and beta. Unchecked
-//! against ComfyUI so far (graph_nodes_ref.py with CAPTURE_ANIMA=1 on a plain Anima graph is the
-//! first check).
+//! Not yet: LoRAs on the text encoder, a noise mask, encoding a picture with the Wan VAE, samplers
+//! other than euler and er_sde, schedulers other than simple and beta.
 
 use super::*;
 use crate::{anima, anima_tokens, qwen3, wan_vae};
@@ -21,6 +20,18 @@ const LATENT_MEAN: [f32; 16] = [
 ];
 const LATENT_STD: [f32; 16] =
     [2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160];
+
+/// Wan21.process_in on a (b, 16, 1, h, w) latent: (latent - mean) * 1.0 / std per channel, in f32
+fn wan21_process_in(z: &Tensor) -> Result<Tensor> {
+    let (b, c, t, h, w) = z.dims5()?;
+    let plane = t * h * w;
+    let mut v: Vec<f32> = z.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    for (i, x) in v.iter_mut().enumerate() {
+        let ch = (i / plane) % c;
+        *x = (*x - LATENT_MEAN[ch]) * 1.0 / LATENT_STD[ch];
+    }
+    Ok(Tensor::from_vec(v, (b, c, t, h, w), z.device())?)
+}
 
 /// An Anima prompt as CLIPTextEncode leaves it: Qwen3's states (1, T, 1024) f32 and the T5 ids
 /// with their weights (the conditioning's t5xxl_ids and t5xxl_weights)
@@ -157,36 +168,57 @@ impl Engine {
         Ok(())
     }
 
-    /// KSampler with an Anima model
-    pub(super) fn anima_ksampler(&mut self, inp: &serde_json::Map<String, Value>) -> Result<Val> {
-        let Val::AnimaModel(m) = self.input(inp, "model")? else { bail!("KSampler: not an Anima model") };
+    /// KSampler with an Anima model, or with `advanced` KSamplerAdvanced: common_ksampler as for
+    /// SDXL (graph.rs ksampler), with Anima's CONST noise scaling and Wan21 latent format
+    pub(super) fn anima_ksampler(&mut self, inp: &serde_json::Map<String, Value>, advanced: bool) -> Result<Val> {
+        let class = if advanced { "KSamplerAdvanced" } else { "KSampler" };
+        let Val::AnimaModel(m) = self.input(inp, "model")? else { bail!("{class}: not an Anima model") };
         let cond = |v: Val, what: &str| -> Result<Rc<AnimaCond>> {
             match v {
                 Val::AnimaCond(c) => Ok(c),
-                _ => bail!("KSampler: {what} is not an Anima prompt (CLIPTextEncode on Qwen3-0.6B)"),
+                _ => bail!("{class}: {what} is not an Anima prompt (CLIPTextEncode on Qwen3-0.6B)"),
             }
         };
         let pos = cond(self.input(inp, "positive")?, "positive")?;
         let neg = cond(self.input(inp, "negative")?, "negative")?;
-        let seed = self.arg(inp, "seed")?.as_u64().context("seed is not a whole number")?;
+        let seed_name = if advanced { "noise_seed" } else { "seed" };
+        let seed = self.arg(inp, seed_name)?.as_u64().with_context(|| format!("{seed_name} is not a whole number"))?;
         let steps = self.int_arg(inp, "steps")?;
         let cfg = self.float_arg(inp, "cfg")?;
         let sampler = self.text_arg(inp, "sampler_name")?;
         let scheduler = self.text_arg(inp, "scheduler")?;
-        let denoise = self.float_arg(inp, "denoise")?;
-        anyhow::ensure!(denoise >= 0.9999, "KSampler: denoise {denoise} on Anima (1 is implemented)");
-        let Val::Latent(lat) = self.input(inp, "latent_image")? else { bail!("KSampler: latent_image is not a latent") };
-        anyhow::ensure!(lat.mask.is_none(), "KSampler: a noise mask on Anima is not implemented yet");
-        let latent = lat.z.clone();
-        // fix_empty_latent_channels: an empty latent takes the model's 16 channels and a time axis
-        anyhow::ensure!(latent.abs()?.sum_all()?.to_scalar::<f32>()? == 0.0, "KSampler: only an empty latent is implemented for Anima");
-        let (b, h, w) = match latent.rank() {
-            4 => (latent.dim(0)?, latent.dim(2)?, latent.dim(3)?),
-            5 => (latent.dim(0)?, latent.dim(3)?, latent.dim(4)?),
-            r => bail!("KSampler: a latent of rank {r}"),
+        let range = self.step_range(inp, advanced)?;
+        let denoise = if advanced { 1.0 } else { self.float_arg(inp, "denoise")? };
+        let Val::Latent(lat) = self.input(inp, "latent_image")? else { bail!("{class}: latent_image is not a latent") };
+        anyhow::ensure!(lat.mask.is_none(), "{class}: a noise mask on Anima is not implemented yet");
+        // fix_empty_latent_channels: an empty latent takes the model's 16 channels, and a picture
+        // latent a time axis; a latent with content (an earlier Anima sampler's) stays as it is
+        let empty = lat.z.abs()?.sum_all()?.to_scalar::<f32>()? == 0.0;
+        let latent = match lat.z.rank() {
+            4 => lat.z.unsqueeze(2)?,
+            5 => lat.z.clone(),
+            r => bail!("{class}: a latent of rank {r}"),
         };
-        anyhow::ensure!(b == 1, "KSampler: a batch of {b} on Anima (one is implemented)");
-        let zeros = Tensor::zeros((b, 16, 1, h, w), DType::F32, &self.dev)?;
+        let (b, c, t, h, w) = latent.dims5()?;
+        anyhow::ensure!(t == 1, "{class}: a latent of {t} frames on Anima (one picture each is implemented)");
+        anyhow::ensure!(empty || c == 16, "{class}: a latent of {c} channels with content is not an Anima latent");
+        let latent = if empty { Tensor::zeros((b, 16, 1, h, w), DType::F32, &self.dev)? } else { latent.to_device(&self.dev)? };
+        // KSampler.set_steps: below 1 the last steps + 1 sigmas of a steps / denoise schedule; at 0
+        // or below none, and CFGGuider.sample hands the latent back before the model loads, as
+        // KSampler.sample does for a start at or past the schedule's end
+        let disc = crate::sampling::Discrete::flow(SHIFT, 1.0);
+        let mut sigmas = if denoise > 0.9999 {
+            disc.schedule(&scheduler, steps, None)?
+        } else if denoise <= 0.0 {
+            return Ok(Val::Latent(lat.with(latent)));
+        } else {
+            let all = disc.schedule(&scheduler, (steps as f64 / denoise) as usize, None)?;
+            all[all.len().saturating_sub(steps + 1)..].to_vec()
+        };
+        if !range.cut(&mut sigmas)? {
+            return Ok(Val::Latent(lat.with(latent)));
+        }
+        let steps = sigmas.len() - 1;
         self.clip = None;
         self.anima_dit(&m)?;
         let dev = self.dev.clone();
@@ -195,14 +227,19 @@ impl Engine {
         // Anima.extra_conds: each prompt's context, once for the sampling
         let pos_ctx = dit.context(&pos.qwen, &pos.t5)?;
         let neg_ctx = dit.context(&neg.qwen, &neg.t5)?;
-        let disc = crate::sampling::Discrete::flow(SHIFT, 1.0);
-        let sigmas = disc.schedule(&scheduler, steps, None)?;
-        let noise =
-            Tensor::from_vec(rng::prepare_noise(seed, 16 * h * w, b, lat.index.as_deref().map(|v| v.as_slice()))?, (b, 16, 1, h, w), &dev)?;
+        // prepare_noise, or prepare_empty_noise for add_noise "disable"
+        let noise = if range.disable_noise {
+            Tensor::zeros((b, 16, 1, h, w), DType::F32, &dev)?
+        } else {
+            Tensor::from_vec(rng::prepare_noise(seed, 16 * h * w, b, lat.index.as_deref().map(|v| v.as_slice()))?, (b, 16, 1, h, w), &dev)?
+        };
+        // inner_sample: a latent with content goes through Wan21.process_in, (latent - mean) * 1.0
+        // / std in f32 (worked here on the CPU, where the division rounds as torch's does on the card)
+        let latent_in = if empty { latent } else { wan21_process_in(&latent)? };
         // CONST.noise_scaling: sigma * (1.0 * noise) + (1.0 - sigma) * latent_image, on the card
         let s0 = Tensor::new(sigmas[0], &dev)?;
         let one_minus = (Tensor::new(1f32, &dev)? - &s0)?;
-        let x = ((noise * 1.0)?.broadcast_mul(&s0)? + zeros.broadcast_mul(&one_minus)?)?;
+        let x = ((noise * 1.0)?.broadcast_mul(&s0)? + latent_in.broadcast_mul(&one_minus)?)?;
         let skip_uncond = (cfg - 1.0).abs() <= 1e-9 * cfg.abs().max(1.0);
         let mut den = AnimaDenoiser { dit, pos: pos_ctx, neg: neg_ctx, cfg: cfg as f32, skip_uncond, dev: &dev, last_uncond: None };
         let mut last = Instant::now();
@@ -215,7 +252,8 @@ impl Engine {
             Ok(())
         };
         let out = crate::sampling::sample_flow(&sampler, &mut den, x, &sigmas, seed, self.sms, &dev, &mut progress, SHIFT)?;
-        // inverse_noise_scaling (latent / (1 - 0)), then Wan21.process_out
+        // inverse_noise_scaling (latent / (1 - the last sigma), 0 unless the noise is left in),
+        // then Wan21.process_out
         let out = out.broadcast_div(&(Tensor::new(1f32, &dev)? - Tensor::new(*sigmas.last().unwrap_or(&0.0), &dev)?)?)?;
         let std = Tensor::new(&LATENT_STD, &dev)?.reshape((1, 16, 1, 1, 1))?;
         let mean = Tensor::new(&LATENT_MEAN, &dev)?.reshape((1, 16, 1, 1, 1))?;
@@ -227,11 +265,20 @@ impl Engine {
         Ok(Val::Latent(lat.with(out)))
     }
 
-    /// VAEDecode of a (1, 16, 1, h, w) latent with the Wan 2.1 VAE: (1, 3, 8h, 8w) f32
+    /// VAEDecode of a (b, 16, 1, h, w) latent with the Wan 2.1 VAE: (b, 3, 8h, 8w) f32. VAE.decode
+    /// asks for one picture's memory_used_decode (2200 * h * w * 64 bf16 values), then decodes as
+    /// many pictures at a time as the free memory holds by that estimate. The batches matter: at
+    /// some sizes (640x640) cuDNN gives two pictures decoded together other bits than one by one.
     pub(super) fn wan_decode(&mut self, z: &Tensor, vae: &Path) -> Result<Tensor> {
         let t = Instant::now();
         let dec = wan_vae::WanDecoder::load(vae, &self.dev)?;
-        let img = dec.decode(z)?;
+        let (b, _, _, h, w) = z.dims5()?;
+        let per = 2200 * h * w * 64 * 2;
+        self.make_room(per * b, Keep::Nothing)?;
+        let chunk = (self.free_vram()? / per).clamp(1, b);
+        let z = z.to_device(&self.dev)?;
+        let pics = (0..b).step_by(chunk).map(|i| dec.decode(&z.narrow(0, i, chunk.min(b - i))?)).collect::<Result<Vec<_>>>()?;
+        let img = Tensor::cat(&pics, 0)?;
         self.dev.synchronize()?;
         self.timings.push(("decode (Wan VAE)".into(), t.elapsed().as_secs_f64()));
         self.vram();

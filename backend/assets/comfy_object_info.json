@@ -7246,5 +7246,80 @@
   "output_node": false,
   "has_intermediate_output": false,
   "search_aliases": []
+ },
+ "ImageBlend": {
+  "input": {
+   "required": {
+    "image1": [
+     "IMAGE",
+     {}
+    ],
+    "image2": [
+     "IMAGE",
+     {}
+    ],
+    "blend_factor": [
+     "FLOAT",
+     {
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01
+     }
+    ],
+    "blend_mode": [
+     "COMBO",
+     {
+      "multiselect": false,
+      "options": [
+       "normal",
+       "multiply",
+       "screen",
+       "overlay",
+       "soft_light",
+       "difference"
+      ]
+     }
+    ]
+   }
+  },
+  "input_order": {
+   "required": [
+    "image1",
+    "image2",
+    "blend_factor",
+    "blend_mode"
+   ]
+  },
+  "is_input_list": false,
+  "output": [
+   "IMAGE"
+  ],
+  "output_is_list": [
+   false
+  ],
+  "output_name": [
+   "IMAGE"
+  ],
+  "output_tooltips": [
+   null
+  ],
+  "output_matchtypes": null,
+  "name": "ImageBlend",
+  "display_name": "Blend Images",
+  "description": "",
+  "python_module": "comfy_extras.nodes_post_processing",
+  "category": "image/filters",
+  "output_node": false,
+  "deprecated": false,
+  "experimental": false,
+  "dev_only": false,
+  "api_node": false,
+  "price_badge": null,
+  "search_aliases": [
+   "mix images"
+  ],
+  "essentials_category": "Image Tools",
+  "has_intermediate_output": false
  }
 }

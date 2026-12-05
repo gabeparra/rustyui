@@ -288,6 +288,7 @@ too. Not yet: LoRAs on the text encoder, `VAEEncode` with the Wan VAE (img2img, 
 | `GetImageSize`, `ImageFromBatch`, `ResizeImagesByLongerEdge`, `PreviewAny` | core |
 | `ImageInvert`, `ImageBatch`, `EmptyImage`, `ImageCrop`, `RepeatImageBatch`, `ImageFlip`, `ImageRotate` | core; `ImageBatch` resizes its second picture to the first one's size as ComfyUI does (bilinear, centre crop) |
 | `ImageCompositeMasked`, `LatentComposite` | core, with masks, feathering and resize_source |
+| `ImageBlend` | core, every mode; a second picture of another size resized as ComfyUI resizes it (bicubic, centre crop), and `soft_light`'s square root as torch's CPU takes it, from MKL |
 | `ConditioningZeroOut` | SDXL and LTX-2.3 conditioning |
 | `PrimitiveString`, `PrimitiveStringMultiline`, `PrimitiveInt`, `PrimitiveFloat`, `PrimitiveBoolean` | core |
 | `ImageResizeKJv2`, `INTConstant`, `PathchSageAttentionKJ`, `PlaySoundKJ` (KJNodes) | `ImageResizeKJv2`: stretch, resize, crop, total_pixels. `PathchSageAttentionKJ` is accepted and disabled; `PlaySoundKJ` plays nothing yet |

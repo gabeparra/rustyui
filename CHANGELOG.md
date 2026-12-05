@@ -35,6 +35,7 @@ All notable changes to rustyui are listed here. The format follows
   `decode_tiled_3d` makes for the Wan 2.1 VAE.
 - `LatentCompositeMasked`, `ThresholdMask`, `CropMask` and `ImageColorToMask`, checked against ComfyUI.
 - `ImageScale`'s `center` crop, and its width or height of 0 that keeps the picture's aspect.
+- `nearest-exact` in `ImageScale`, `ImageScaleBy` and `ImageScaleToTotalPixels`.
 - `ImageBlend` in all six modes, checked against ComfyUI. Its `soft_light` takes the square root
   from MKL's `vmsSqrt` as torch's CPU kernel does, since that is an ulp from `sqrt` for about one
   value in five.

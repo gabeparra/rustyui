@@ -129,10 +129,14 @@ pub(super) fn latent_upscale(z: &Tensor, width: usize, height: usize, method: &s
 /// (Pillow hands back a copy); bilinear and bicubic are torch's CPU F.interpolate, bit for bit.
 pub(super) fn resize_image(img: &Tensor, w: usize, h: usize, method: &str, dev: &Device) -> Result<Tensor> {
     let (b, _, ih, iw) = img.dims4()?;
-    if !matches!(method, "lanczos" | "bilinear" | "bicubic") {
-        bail!("resizing with {method} is not implemented yet (lanczos, bilinear and bicubic are)");
+    if !matches!(method, "lanczos" | "bilinear" | "bicubic" | "nearest-exact") {
+        bail!("resizing with {method} is not implemented yet (nearest-exact, lanczos, bilinear and bicubic are)");
     }
     anyhow::ensure!(w > 0 && h > 0, "cannot resize to {w}x{h}");
+    if method == "nearest-exact" {
+        // torch's nearest-exact only picks pixels, alike in either memory order
+        return latent_upscale(img, w, h, "nearest-exact", "disabled");
+    }
     if method == "bicubic" {
         // torch's CPU F.interpolate, which sums alike in either memory order for float
         let x: Vec<f32> = img.to_dtype(DType::F32)?.contiguous()?.flatten_all()?.to_vec1()?;

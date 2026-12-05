@@ -275,7 +275,6 @@ impl Engine {
                 let Val::Latent(l) = self.input(inp, "samples")? else {
                     bail!("VAEDecodeTiled: only SDXL latents are implemented (not LTX-2.3's)")
                 };
-                anyhow::ensure!(l.z.rank() == 4, "VAEDecodeTiled: only SDXL latents are implemented (not Anima's)");
                 let Val::Vae(path) = self.input(inp, "vae")? else { bail!("VAEDecodeTiled: not a vae") };
                 let tile_size = self.int_arg(inp, "tile_size")?;
                 let mut overlap = self.int_arg(inp, "overlap")?;
@@ -283,7 +282,12 @@ impl Engine {
                     overlap = tile_size / 4;
                 }
                 anyhow::ensure!(tile_size >= 64, "VAEDecodeTiled: tile_size {tile_size} is below ComfyUI's minimum of 64");
-                vec![Val::Image(self.vae_decode_tiled(&l.z, &path, tile_size / 8, overlap / 8)?)]
+                if l.z.rank() == 5 {
+                    // Anima's (b, 16, 1, h, w) latent and the Wan VAE: one pass, not three
+                    vec![Val::Image(self.wan_decode_tiled(&l.z, &path, tile_size / 8, overlap / 8)?)]
+                } else {
+                    vec![Val::Image(self.vae_decode_tiled(&l.z, &path, tile_size / 8, overlap / 8)?)]
+                }
             }
             "VAEEncodeTiled" => {
                 // nodes.py VAEEncodeTiled: tile_size and overlap in pixels, as encode_tiled takes them;

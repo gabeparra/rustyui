@@ -284,4 +284,31 @@ impl Engine {
         self.vram();
         Ok(img)
     }
+
+    /// VAEDecodeTiled with the Wan 2.1 VAE: VAE.decode_tiled_3d, one tiled_scale_multidim pass over
+    /// (frames, rows, columns) with tiles of (16, tile, tile) and an overlap of (2, overlap,
+    /// overlap). A picture is one latent frame, so the frame axis never tiles or feathers (its
+    /// feather of 4 * 2 - 3 frames is not below the one frame there is), and the pass is
+    /// tiled_scale's over rows and columns: each window decoded on the card one at a time, blended
+    /// on the host in f32 as ComfyUI blends it on the CPU, then process_output.
+    pub(super) fn wan_decode_tiled(&mut self, z: &Tensor, vae: &Path, tile: usize, overlap: usize) -> Result<Tensor> {
+        let t = Instant::now();
+        let dec = wan_vae::WanDecoder::load(vae, &self.dev)?;
+        let (b, _, frames, h, w) = z.dims5()?;
+        anyhow::ensure!(frames == 1, "VAEDecodeTiled: the Wan VAE decodes pictures so far, not {frames} frames");
+        // memory_used_decode of _tile_bounded_shape: one tile, with no factor for the batch
+        self.make_room(2200 * h.min(tile) * w.min(tile) * 64 * 2, Keep::Nothing)?;
+        let z = z.to_device(&self.dev)?;
+        let mut f = |bi: usize, y: usize, x: usize, th: usize, tw: usize| -> Result<Vec<f32>> {
+            let win = z.narrow(0, bi, 1)?.narrow(3, y, th)?.narrow(4, x, tw)?.contiguous()?;
+            Ok(dec.decode_raw(&win, |_, _| {})?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?)
+        };
+        let mut px = crate::vae::tiled_scale_host(b, h, w, (tile, tile), overlap, 8.0, 3, &mut f)?;
+        // process_output: image.add_(1.0).div_(2.0).clamp_(0.0, 1.0)
+        px.iter_mut().for_each(|v| *v = ((*v + 1.0f32) / 2.0f32).clamp(0.0, 1.0));
+        let img = Tensor::from_vec(px, (b, 3, h * 8, w * 8), &self.dev)?;
+        self.timings.push(("decode tiled (Wan VAE)".into(), t.elapsed().as_secs_f64()));
+        self.vram();
+        Ok(img)
+    }
 }

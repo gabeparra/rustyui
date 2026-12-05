@@ -515,6 +515,10 @@ mod tests {
             ((4, 9), 1, 0x8725808fe377f8f9),
             ((13, 17), 3, 0xf261031678b4857d),
             ((6, 4), 0, 0xa682a22f352a9a4d),
+            // a feather of 6 on tiles of 10 and 12 output rows or columns: ramps of k/6, and the
+            // middle rows or columns multiplied by both ends' ramps
+            ((5, 6), 3, 0x68bd332ef92af040),
+            ((7, 5), 3, 0xabe51117192c09ec),
         ] {
             let mut up = |_: usize, y: usize, x0: usize, h: usize, w: usize| -> anyhow::Result<Vec<f32>> {
                 let k = (1.0 + 0.013 * h as f64 + 0.007 * w as f64) as f32;

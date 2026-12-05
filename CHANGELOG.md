@@ -33,6 +33,7 @@ All notable changes to rustyui are listed here. The format follows
   tiles' feathered blend follows `comfy.utils.tiled_scale` in f32 on the host, as ComfyUI runs it on
   the CPU. `VAEDecodeTiled` decodes Anima's latents too, in the one pass of tiles
   `decode_tiled_3d` makes for the Wan 2.1 VAE.
+- `ImageScale`'s `center` crop, and its width or height of 0 that keeps the picture's aspect.
 - `ImageBlend` in all six modes, checked against ComfyUI. Its `soft_light` takes the square root
   from MKL's `vmsSqrt` as torch's CPU kernel does, since that is an ulp from `sqrt` for about one
   value in five.

@@ -476,8 +476,15 @@ impl Engine {
                     Some(r) if r.starts_with("180") => link = inp.get("image").cloned(),
                     _ => return Ok(false),
                 },
+                "ImageScale"
+                    if inp.get("width").and_then(|v| v.as_u64()) == Some(0) && inp.get("height").and_then(|v| v.as_u64()) == Some(0) =>
+                {
+                    // no size: the picture itself
+                    link = inp.get("image").cloned();
+                }
                 "ImageScale" | "ImageScaleBy" | "ImageResizeKJv2" => {
                     // bilinear and bicubic allocate their output in the input's memory format
+                    // (a centre crop's narrowed view keeps its order of strides)
                     if !matches!(inp.get("upscale_method").and_then(|v| v.as_str()), Some("bilinear" | "bicubic")) {
                         return Ok(false);
                     }
@@ -882,12 +889,37 @@ impl Engine {
                 vec![Val::Image(self.resize_image(&img, &method, side(iw), side(ih), "ImageScaleToTotalPixels")?)]
             }
             "ImageScale" => {
+                // nodes.py ImageScale: a width or height of 0 keeps the picture's aspect (both 0 keep
+                // the picture), then common_upscale, whose centre crop cuts the picture to the new
+                // aspect about its middle before resizing
                 let method = self.text_arg(inp, "upscale_method")?;
-                let w = self.int_arg(inp, "width")?;
-                let h = self.int_arg(inp, "height")?;
+                let mut w = self.int_arg(inp, "width")?;
+                let mut h = self.int_arg(inp, "height")?;
                 let crop = self.text_arg(inp, "crop")?;
                 let Val::Image(img) = self.input(inp, "image")? else { bail!("ImageScale: not an image") };
-                anyhow::ensure!(crop == "disabled", "ImageScale: crop {crop} is not implemented yet (disabled is)");
+                if w == 0 && h == 0 {
+                    return Ok(vec![Val::Image(img)]);
+                }
+                let (_, _, ih, iw) = img.dims4()?;
+                if w == 0 {
+                    w = (ltx_nodes::round_half_even(iw as f64 * h as f64 / ih as f64) as usize).max(1);
+                } else if h == 0 {
+                    h = (ltx_nodes::round_half_even(ih as f64 * w as f64 / iw as f64) as usize).max(1);
+                }
+                let img = match crop.as_str() {
+                    "disabled" => img,
+                    "center" => {
+                        let (old, new) = (iw as f64 / ih as f64, w as f64 / h as f64);
+                        let (mut x, mut y) = (0, 0);
+                        if old > new {
+                            x = ltx_nodes::round_half_even((iw as f64 - iw as f64 * (new / old)) / 2.0) as usize;
+                        } else if old < new {
+                            y = ltx_nodes::round_half_even((ih as f64 - ih as f64 * (old / new)) / 2.0) as usize;
+                        }
+                        img.narrow(2, y, ih - 2 * y)?.narrow(3, x, iw - 2 * x)?
+                    }
+                    other => bail!("ImageScale: crop {other:?}"),
+                };
                 vec![Val::Image(self.resize_image(&img, &method, w, h, "ImageScale")?)]
             }
             "VAEEncode" => {

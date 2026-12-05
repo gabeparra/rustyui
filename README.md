@@ -224,7 +224,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `RepeatLatentBatch`, `LatentFromBatch`, `LatentBatch`, `BatchLatentsNode`, `LatentBatchSeedBehavior` | batches of latents: copies (e.g. img2img variations from one picture), a slice of a batch, latents joined into one batch (later ones resized to the first's size as ComfyUI resizes them), and each latent's `batch_index`, which picks its noise from the seed as ComfyUI's `prepare_noise` does, so a latent taken from a batch renders as it did in the batch |
 | `LoadImage`, `LoadImageMask`, `SetLatentNoiseMask`, `VAEEncodeForInpaint`, `ImagePadForOutpaint` | img2img, inpainting and outpainting (the padded picture's feathered mask into either masked encode) |
 | `UpscaleModelLoader`, `ImageUpscaleWithModel` | tiled 512 px with 32 px of overlap, as `comfy.utils.tiled_scale` |
-| `ImageScale`, `ImageScaleBy`, `ImageScaleToTotalPixels` | `lanczos`, `bilinear`, `bicubic` |
+| `ImageScale`, `ImageScaleBy`, `ImageScaleToTotalPixels` | `lanczos`, `bilinear`, `bicubic`; `ImageScale`'s centre crop, and a width or height of 0 for the picture's own aspect |
 | `SaveImage`, `PreviewImage` | ComfyUI's file naming and PNG text chunks; a preview goes to `temp/` beside the models folder, as ComfyUI keeps it |
 
 **Masks, regions and hooks (SDXL)**

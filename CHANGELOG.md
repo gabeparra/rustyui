@@ -29,6 +29,9 @@ All notable changes to rustyui are listed here. The format follows
   on an earlier Anima sampler's latent, with `LatentUpscale` and `LatentUpscaleBy` on Anima's
   latents, checked against ComfyUI. The Wan VAE decodes a batch in the groups ComfyUI's memory
   estimate makes, since at some sizes cuDNN gives a group of pictures other bits than one at a time.
+- `VAEDecodeTiled` and `VAEEncodeTiled` for SDXL, every pixel and latent value ComfyUI's: the
+  tiles' feathered blend follows `comfy.utils.tiled_scale` in f32 on the host, as ComfyUI runs it on
+  the CPU.
 - `bicubic` in `LatentUpscale` and `LatentUpscaleBy`, and `LatentBlend` of two latent sizes, as torch's
   CPU kernel computes it.
 - `bicubic` in `ImageScale`, `ImageScaleBy` and `ImageScaleToTotalPixels`.

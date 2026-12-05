@@ -217,7 +217,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `CLIPSetLastLayer`, `CLIPTextEncode`, `ConditioningConcat`, `ConditioningAverage` | `(word:1.2)` weights, `embedding:name`, ComfyUI's 77-token chunks; two prompts of different lengths average as ComfyUI cuts or pads them |
 | `CLIPTextEncodeSDXL` | a prompt for CLIP-G and one for CLIP-L (the shorter padded with the empty prompt's chunks), and the size, crop and target size SDXL is conditioned on |
 | `EmptyLatentImage`, `VAEEncode`, `VAEDecode` | |
-| `VAEDecodeTiled`, `VAEEncodeTiled` | ComfyUI's three passes of tiles (the tile, then halved one way and doubled the other), each tile run on the card and the feathered tiles blended in f32 on the host as ComfyUI blends them on the CPU; SDXL's VAE only, not yet video or Anima's |
+| `VAEDecodeTiled`, `VAEEncodeTiled` | ComfyUI's three passes of tiles (the tile, then halved one way and doubled the other), each tile run on the card and the feathered tiles blended in f32 on the host as ComfyUI blends them on the CPU. `VAEDecodeTiled` also decodes Anima's latents (below); not yet LTX-2.3's |
 | `KSampler`, `KSamplerAdvanced` | samplers `euler`, `euler_ancestral`, `euler_ancestral_cfg_pp`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_2m_sde_gpu`, `er_sde`; schedulers `simple`, `normal`, `karras`, `sgm_uniform`, `beta`; denoise below 1; the advanced node's start and end steps, noise off and leftover noise, for passes that hand a latent on |
 | `LatentUpscale`, `LatentUpscaleBy` | `nearest-exact`, `bilinear`, `bicubic` (torch's CPU kernel, bit for bit) |
 | `LatentFlip`, `LatentRotate`, `LatentCrop`, `LatentBlend`, `LatentAdd`, `LatentSubtract`, `LatentMultiply` | a noise mask passes through unchanged, as in ComfyUI; a second latent of another size is resized as ComfyUI resizes it (bicubic for `LatentBlend`, bilinear for `LatentAdd` and `LatentSubtract`, centre crop) |
@@ -271,8 +271,8 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 **Anima**
 
 `CLIPLoader` (Qwen3-0.6B), `UNETLoader`, `CLIPTextEncode`, `EmptyLatentImage`, `KSampler` and
-`KSamplerAdvanced` (`euler` or `er_sde`; `simple` or `beta`), `VAELoader` and `VAEDecode` with the
-Wan 2.1 VAE. Checked
+`KSamplerAdvanced` (`euler` or `er_sde`; `simple` or `beta`), `VAELoader`, and `VAEDecode` and
+`VAEDecodeTiled` (one pass of tiles, as ComfyUI tiles a video VAE) with the Wan 2.1 VAE. Checked
 on an RTX 4090 against ComfyUI 0.39.0 with circlestone-labs' published `anima-base-v1.0`,
 `qwen_3_06b_base` and `qwen_image_vae` files and two fine-tunes, at 1024x1024, 832x1216 and
 1216x832, prompts of 1 to 121 tokens, CFG 3 to 4.5: every picture identical to ComfyUI's, and on

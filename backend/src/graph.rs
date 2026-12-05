@@ -451,7 +451,8 @@ impl Engine {
     /// against ComfyUI's node, 2026-10-15). ImageBatch, RepeatImageBatch, EmptyImage and
     /// ImagePadForOutpaint make NHWC memory (torch.cat, repeat and torch.ones lay their result out
     /// afresh), ImageInvert, ImageFlip and ImageCrop keep their input's order of strides (a crop is
-    /// not dense, but a convolution after it follows that order), and ImageRotate keeps it for a
+    /// not dense, but a convolution after it follows that order), ImageBlend keeps image1's (its first
+    /// operand orders the result), and ImageRotate keeps it for a
     /// half turn, copies it out as NHWC for none and leaves an NCHW order for a quarter turn (what
     /// torch's convolutions and elementwise ops chose after each, 2026-12-03). Anything else
     /// counts as NCHW.
@@ -469,6 +470,7 @@ impl Engine {
                 }
                 "ImageBatch" | "RepeatImageBatch" | "EmptyImage" | "ImagePadForOutpaint" => return Ok(true),
                 "ImageFromBatch" | "DetailerForEach" | "ImageInvert" | "ImageFlip" | "ImageCrop" => link = inp.get("image").cloned(),
+                "ImageBlend" => link = inp.get("image1").cloned(),
                 "ImageRotate" => match inp.get("rotation").and_then(|v| v.as_str()) {
                     Some("none") => return Ok(true),
                     Some(r) if r.starts_with("180") => link = inp.get("image").cloned(),

@@ -14,6 +14,7 @@ use super::*;
 /// The nodes this file runs
 pub const IMAGE_NODES: &[&str] = &[
     "ImageInvert",
+    "ImageBlend",
     "ImageBatch",
     "EmptyImage",
     "PreviewImage",
@@ -161,6 +162,52 @@ impl Engine {
                 let img = image(self, "image")?;
                 anyhow::ensure!(img.dim(1)? == 3, "ImageInvert: a picture with {} channels is not implemented yet", img.dim(1)?);
                 vec![Val::Image((img.ones_like()? - img)?)]
+            }
+            "ImageBlend" => {
+                // comfy_extras/nodes_post_processing.py Blend, in f32 on the CPU where ComfyUI holds
+                // its pictures: image2 brought to image1's size by common_upscale (bicubic, centre
+                // crop) when their shapes differ, the mode's picture, then
+                // clamp(image1 * (1 - blend_factor) + blended * blend_factor, 0, 1), each Python
+                // float rounded to f32 before it multiplies (torch's CPU scalar ops). soft_light's
+                // sqrt is torch's, MKL's vmsSqrt.
+                let (a, b) = (image(self, "image1")?, image(self, "image2")?);
+                let f = self.float_arg(inp, "blend_factor")?;
+                let mode = self.text_arg(inp, "blend_mode")?;
+                let (na, ca, h, w) = a.dims4()?;
+                let (nb, cb, hb, wb) = b.dims4()?;
+                anyhow::ensure!(ca == 3 && cb == 3, "ImageBlend: pictures with an alpha channel are not implemented yet");
+                anyhow::ensure!(na == nb || na == 1 || nb == 1, "ImageBlend: batches of {na} and {nb} pictures do not broadcast");
+                let b = if (hb, wb) == (h, w) { b } else { super::util_nodes::latent_upscale(&b, w, h, "bicubic", "center")? };
+                let av: Vec<f32> = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                let bv: Vec<f32> = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                let roots = if mode == "soft_light" { crate::torchcpu::sqrt_f32(&av) } else { vec![] };
+                let (k1, k2) = ((1.0 - f) as f32, f as f32);
+                let per = 3 * h * w;
+                let n = na.max(nb);
+                let mut out = Vec::with_capacity(n * per);
+                for i in 0..n {
+                    let (ia, ib) = ((i % na) * per, (i % nb) * per);
+                    for j in 0..per {
+                        let (x, y) = (av[ia + j], bv[ib + j]);
+                        let blended = match mode.as_str() {
+                            "normal" => y,
+                            "multiply" => x * y,
+                            "screen" => 1.0 - (1.0 - x) * (1.0 - y),
+                            "overlay" if x <= 0.5 => 2.0 * x * y,
+                            "overlay" => 1.0 - 2.0 * (1.0 - x) * (1.0 - y),
+                            "soft_light" if y <= 0.5 => x - (1.0 - 2.0 * y) * x * (1.0 - x),
+                            "soft_light" => {
+                                // g(x): ((16x - 12)x + 4)x up to 0.25, sqrt above
+                                let g = if x <= 0.25 { ((16.0 * x - 12.0) * x + 4.0) * x } else { roots[ia + j] };
+                                x + (2.0 * y - 1.0) * (g - x)
+                            }
+                            "difference" => x - y,
+                            other => bail!("ImageBlend: unknown blend_mode {other:?}"),
+                        };
+                        out.push((x * k1 + blended * k2).clamp(0.0, 1.0));
+                    }
+                }
+                vec![Val::Image(Tensor::from_vec(out, (n, 3, h, w), &dev)?)]
             }
             "ImageBatch" => {
                 // the second picture takes the first one's size (common_upscale, bilinear, the

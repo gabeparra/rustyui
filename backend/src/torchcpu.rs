@@ -14,6 +14,7 @@ extern "C" {
     fn vmdLn(n: i32, a: *const f64, r: *mut f64, mode: i64);
     fn vmsCos(n: i32, a: *const f32, r: *mut f32, mode: i64);
     fn vmsSin(n: i32, a: *const f32, r: *mut f32, mode: i64);
+    fn vmsSqrt(n: i32, a: *const f32, r: *mut f32, mode: i64);
 }
 
 /// VML_HA | VML_FTZDAZ_OFF | VML_ERRMODE_IGNORE (mkl_vml_defines.h)
@@ -24,6 +25,17 @@ const VML_MODE: i64 = 0x0000_0002 | 0x0014_0000 | 0x0000_0100;
 pub fn exp_f32(x: &[f32]) -> Vec<f32> {
     let mut y = vec![0f32; x.len()];
     unsafe { vmsExp(x.len() as i32, x.as_ptr(), y.as_mut_ptr(), VML_MODE) };
+    y
+}
+
+/// torch.sqrt on a CPU f32 tensor: at::vml hands it to MKL's vmsSqrt too, whose VML_HA results
+/// are a correctly rounded square root only most of the time (one value in five of [0, 1) lands an
+/// ulp away, 2026-12-05), so f32::sqrt is not torch's
+pub fn sqrt_f32(x: &[f32]) -> Vec<f32> {
+    let mut y = vec![0f32; x.len()];
+    for (i, o) in x.chunks(1 << 30).zip(y.chunks_mut(1 << 30)) {
+        unsafe { vmsSqrt(i.len() as i32, i.as_ptr(), o.as_mut_ptr(), VML_MODE) };
+    }
     y
 }
 

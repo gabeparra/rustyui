@@ -231,7 +231,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 
 | Node | Notes |
 |---|---|
-| `SolidMask`, `MaskComposite`, `FeatherMask`, `GrowMask`, `InvertMask`, `MaskToImage`, `ImageToMask` | |
+| `SolidMask`, `MaskComposite`, `FeatherMask`, `GrowMask`, `InvertMask`, `MaskToImage`, `ImageToMask`, `ThresholdMask`, `CropMask`, `ImageColorToMask` | |
 | `ConditioningCombine`, `ConditioningSetMask` | a prompt over part of the picture |
 | `ConditioningSetTimestepRange` | a prompt for part of the steps; a side left with no prompt at a step predicts zeros there, as ComfyUI's does |
 | `CreateHookLora`, `CreateHookLoraModelOnly`, `CombineHooks2`, `SetClipHooks`, `ConditioningSetProperties`, `ConditioningSetPropertiesAndCombine` | a LoRA for some prompts only. Not yet: mask bounds, timestep ranges, `schedule_clip` |
@@ -287,7 +287,7 @@ too. Not yet: LoRAs on the text encoder, `VAEEncode` with the Wan VAE (img2img, 
 |---|---|
 | `GetImageSize`, `ImageFromBatch`, `ResizeImagesByLongerEdge`, `PreviewAny` | core |
 | `ImageInvert`, `ImageBatch`, `EmptyImage`, `ImageCrop`, `RepeatImageBatch`, `ImageFlip`, `ImageRotate` | core; `ImageBatch` resizes its second picture to the first one's size as ComfyUI does (bilinear, centre crop) |
-| `ImageCompositeMasked`, `LatentComposite` | core, with masks, feathering and resize_source |
+| `ImageCompositeMasked`, `LatentCompositeMasked`, `LatentComposite` | core, with masks, feathering and resize_source |
 | `ImageBlend` | core, every mode; a second picture of another size resized as ComfyUI resizes it (bicubic, centre crop), and `soft_light`'s square root as torch's CPU takes it, from MKL |
 | `ConditioningZeroOut` | SDXL and LTX-2.3 conditioning |
 | `PrimitiveString`, `PrimitiveStringMultiline`, `PrimitiveInt`, `PrimitiveFloat`, `PrimitiveBoolean` | core |

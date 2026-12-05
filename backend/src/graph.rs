@@ -485,7 +485,7 @@ impl Engine {
                 "ImageScale" | "ImageScaleBy" | "ImageResizeKJv2" => {
                     // bilinear and bicubic allocate their output in the input's memory format
                     // (a centre crop's narrowed view keeps its order of strides)
-                    if !matches!(inp.get("upscale_method").and_then(|v| v.as_str()), Some("bilinear" | "bicubic")) {
+                    if !matches!(inp.get("upscale_method").and_then(|v| v.as_str()), Some("bilinear" | "bicubic" | "nearest-exact")) {
                         return Ok(false);
                     }
                     link = inp.get("image").cloned();
@@ -963,8 +963,14 @@ impl Engine {
     /// the picture as bytes, as ComfyUI's lanczos hands it over), "bilinear" or "bicubic"
     /// (F.interpolate on the CPU; float bicubic sums alike in either memory order)
     fn resize_image(&mut self, img: &Tensor, method: &str, w: usize, h: usize, node: &str) -> Result<Tensor> {
-        if !matches!(method, "lanczos" | "bilinear" | "bicubic") || w == 0 || h == 0 {
-            bail!("{node}: only lanczos, bilinear or bicubic to a size of at least 1x1 is implemented (got {method}, {w}x{h})");
+        if !matches!(method, "lanczos" | "bilinear" | "bicubic" | "nearest-exact") || w == 0 || h == 0 {
+            bail!(
+                "{node}: only nearest-exact, lanczos, bilinear or bicubic to a size of at least 1x1 is implemented (got {method}, {w}x{h})"
+            );
+        }
+        if method == "nearest-exact" {
+            // torch's nearest-exact only picks pixels, alike in either memory order
+            return util_nodes::latent_upscale(img, w, h, "nearest-exact", "disabled");
         }
         let t = Instant::now();
         let (b, _, ih, iw) = img.dims4()?;

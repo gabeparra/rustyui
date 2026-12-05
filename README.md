@@ -217,6 +217,7 @@ node's name. Widget inputs take links from INT, FLOAT, STRING and BOOLEAN output
 | `CLIPSetLastLayer`, `CLIPTextEncode`, `ConditioningConcat`, `ConditioningAverage` | `(word:1.2)` weights, `embedding:name`, ComfyUI's 77-token chunks; two prompts of different lengths average as ComfyUI cuts or pads them |
 | `CLIPTextEncodeSDXL` | a prompt for CLIP-G and one for CLIP-L (the shorter padded with the empty prompt's chunks), and the size, crop and target size SDXL is conditioned on |
 | `EmptyLatentImage`, `VAEEncode`, `VAEDecode` | |
+| `VAEDecodeTiled`, `VAEEncodeTiled` | ComfyUI's three passes of tiles (the tile, then halved one way and doubled the other), each tile run on the card and the feathered tiles blended in f32 on the host as ComfyUI blends them on the CPU; SDXL's VAE only, not yet video or Anima's |
 | `KSampler`, `KSamplerAdvanced` | samplers `euler`, `euler_ancestral`, `euler_ancestral_cfg_pp`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_2m_sde_gpu`, `er_sde`; schedulers `simple`, `normal`, `karras`, `sgm_uniform`, `beta`; denoise below 1; the advanced node's start and end steps, noise off and leftover noise, for passes that hand a latent on |
 | `LatentUpscale`, `LatentUpscaleBy` | `nearest-exact`, `bilinear`, `bicubic` (torch's CPU kernel, bit for bit) |
 | `LatentFlip`, `LatentRotate`, `LatentCrop`, `LatentBlend`, `LatentAdd`, `LatentSubtract`, `LatentMultiply` | a noise mask passes through unchanged, as in ComfyUI; a second latent of another size is resized as ComfyUI resizes it (bicubic for `LatentBlend`, bilinear for `LatentAdd` and `LatentSubtract`, centre crop) |
@@ -581,7 +582,7 @@ a cold run that differs only through this order apart from real differences.
 | LoRA | folded as ComfyUI's server folds them: in the compute dtype, each `up @ down` on torch's GEMM, scaled and rounded LoRA by LoRA in order. Nodes run in ComfyUI's execution order, which this depends on |
 | Schedules | ComfyUI's sigma table and schedules, bit for bit at every step count from 1 to 300, using torch's CPU kernels: an FMA linspace, Sleef's `powf` for karras, and Intel MKL's `exp` and `log`, which torch itself links. `beta` matches scipy's `beta.ppf` for 1 to 1000 steps |
 | Upscaling | ESRGAN in f32 on torch's convolutions, tiled and feathered as ComfyUI tiles, NHWC or NCHW memory as torch would have it; lanczos ported from Pillow's `Resample.c`; bilinear as `F.interpolate` |
-| VAE | bf16 decode, attention on torch's memory-efficient kernel, pixels as `trunc(255 * clamp((x + 1) / 2, 0, 1))` |
+| VAE | bf16 decode, attention on torch's memory-efficient kernel, pixels as `trunc(255 * clamp((x + 1) / 2, 0, 1))`; the tiled nodes' feathered tiles summed and divided in f32 in `tiled_scale`'s order, as ComfyUI does on the CPU |
 | ControlNet, preprocessors | the hint encoder and union merge in f16; Canny as kornia runs it; Depth Anything V2 as comfyui_controlnet_aux runs it, with OpenCV's resizes ported or called through IPP |
 | SAM 3 | as ComfyUI-RMBG runs it under torch's bf16 autocast, including its TF32 feed-forward and the decoder's explicit attention GEMMs |
 | Impact's detailer | the pack's CPU steps (oneDNN's blur, OpenCV's contours, Pillow's LANCZOS) reproduced, then KSampler with Impact's differences |

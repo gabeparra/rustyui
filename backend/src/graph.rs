@@ -1352,11 +1352,56 @@ impl Engine {
         let img = img.narrow(2, (h % 8) / 2, ch)?.narrow(3, (w % 8) / 2, cw)?.contiguous()?;
         // VAE.memory_used_encode: 1767 bytes a pixel for the SDXL VAE in bf16, ComfyUI's estimate
         let (b, _, _, _) = img.dims4()?;
+        let enc = self.vae_encoder(path, 1767 * 2 * b * ch * cw)?;
+        let z = match enc.encode(&img, nhwc) {
+            Err(e) if ltx_nodes::is_oom(&e) && self.room_after_oom(Keep::VaeEnc)? => enc.encode(&img, nhwc)?,
+            r => r?,
+        };
+        self.dev.synchronize()?;
+        self.vram();
+        self.timings.push(("vae encode".into(), t.elapsed().as_secs_f64()));
+        Ok(z)
+    }
+
+    /// VAEEncodeTiled with the SDXL VAE (VAE.encode_tiled_): the picture cropped to a multiple of 8
+    /// as VAEEncode crops it, each window of `tile` pixels square and its two halved and doubled
+    /// shapes encoded on the card one at a time (channels-last when ComfyUI holds the picture as
+    /// NHWC memory, as the narrowed tile keeps its order of strides), blended on the host in f32 as
+    /// ComfyUI blends them on the CPU. A window met again is encoded once.
+    fn vae_encode_tiled(&mut self, img: &Tensor, nhwc: bool, path: &Path, tile: usize, overlap: usize) -> Result<Tensor> {
+        let t = Instant::now();
+        let (b, _, h, w) = img.dims4()?;
+        let (ch, cw) = (h / 8 * 8, w / 8 * 8);
+        let img = img.narrow(2, (h % 8) / 2, ch)?.narrow(3, (w % 8) / 2, cw)?;
+        // memory_used_encode of the whole picture, as encode_tiled estimates it
+        let enc = self.vae_encoder(path, 1767 * 2 * b * ch * cw)?;
+        let mut last: Option<([usize; 5], Vec<f32>)> = None;
+        let mut f = |bi: usize, y: usize, x: usize, th: usize, tw: usize| -> Result<Vec<f32>> {
+            let key = [bi, y, x, th, tw];
+            if let Some((k, v)) = &last {
+                if *k == key {
+                    return Ok(v.clone());
+                }
+            }
+            let win = img.narrow(0, bi, 1)?.narrow(2, y, th)?.narrow(3, x, tw)?.contiguous()?;
+            let out = enc.encode(&win, nhwc)?.flatten_all()?.to_vec1::<f32>()?;
+            last = Some((key, out.clone()));
+            Ok(out)
+        };
+        let z = crate::vae::encode_tiled_host(b, ch, cw, tile, tile, overlap, &mut f)?;
+        let z = Tensor::from_vec(z, (b, 4, ch / 8, cw / 8), &self.dev)?;
+        self.vram();
+        self.timings.push(("vae encode tiled".into(), t.elapsed().as_secs_f64()));
+        Ok(z)
+    }
+
+    /// The SDXL VAE encoder from `path`, loaded once and kept, with room made for `need` bytes
+    fn vae_encoder(&mut self, path: &Path, need: usize) -> Result<Rc<Encoder>> {
         if self.vae_enc.as_ref().is_some_and(|(p, _)| p != path) {
             self.vae_enc = None;
         }
-        self.make_room(1767 * 2 * b * ch * cw, Keep::VaeEnc)?;
-        let enc = match &self.vae_enc {
+        self.make_room(need, Keep::VaeEnc)?;
+        Ok(match &self.vae_enc {
             Some((p, e)) if p == path => e.clone(),
             _ => {
                 self.vae_enc = None;
@@ -1379,15 +1424,7 @@ impl Engine {
                 self.vae_enc = Some((path.to_path_buf(), e.clone()));
                 e
             }
-        };
-        let z = match enc.encode(&img, nhwc) {
-            Err(e) if ltx_nodes::is_oom(&e) && self.room_after_oom(Keep::VaeEnc)? => enc.encode(&img, nhwc)?,
-            r => r?,
-        };
-        self.dev.synchronize()?;
-        self.vram();
-        self.timings.push(("vae encode".into(), t.elapsed().as_secs_f64()));
-        Ok(z)
+        })
     }
 
     /// VAE.decode of an SDXL latent to an IMAGE (b, 3, h, w)
@@ -1395,11 +1432,53 @@ impl Engine {
         let t = Instant::now();
         // VAE.memory_used_decode: 2178 * 64 bytes a latent pixel for the SDXL VAE in bf16
         let (b, _, h, w) = z.dims4()?;
+        let dec = self.vae_decoder(path, 2178 * 64 * 2 * b * h * w)?;
+        let img = match dec.decode(z) {
+            Err(e) if ltx_nodes::is_oom(&e) && self.room_after_oom(Keep::VaeDec)? => dec.decode(z)?,
+            r => r?,
+        };
+        self.dev.synchronize()?;
+        self.vram();
+        self.timings.push(("vae decode".into(), t.elapsed().as_secs_f64()));
+        Ok(img)
+    }
+
+    /// VAEDecodeTiled with the SDXL VAE (VAE.decode_tiled_): each window of `tile_x` latent pixels
+    /// square and its two halved and doubled shapes decoded on the card one at a time, as ComfyUI
+    /// does, and blended on the host in f32 as ComfyUI blends them on the CPU. A window met again
+    /// (a latent that fits every tile shape) is decoded once.
+    fn vae_decode_tiled(&mut self, z: &Tensor, path: &Path, tile_x: usize, overlap: usize) -> Result<Tensor> {
+        let t = Instant::now();
+        let (b, _, h, w) = z.dims4()?;
+        // memory_used_decode of _tile_bounded_shape: the latent clamped to one tile
+        let dec = self.vae_decoder(path, 2178 * 64 * 2 * b * h.min(tile_x) * w.min(tile_x))?;
+        let mut last: Option<([usize; 5], Vec<f32>)> = None;
+        let mut f = |bi: usize, y: usize, x: usize, th: usize, tw: usize| -> Result<Vec<f32>> {
+            let key = [bi, y, x, th, tw];
+            if let Some((k, v)) = &last {
+                if *k == key {
+                    return Ok(v.clone());
+                }
+            }
+            let win = z.narrow(0, bi, 1)?.narrow(2, y, th)?.narrow(3, x, tw)?.contiguous()?;
+            let out = dec.decode_raw(&win)?.flatten_all()?.to_vec1::<f32>()?;
+            last = Some((key, out.clone()));
+            Ok(out)
+        };
+        let px = crate::vae::decode_tiled_host(b, h, w, tile_x, tile_x, overlap, &mut f)?;
+        let img = Tensor::from_vec(px, (b, 3, h * 8, w * 8), &self.dev)?;
+        self.vram();
+        self.timings.push(("vae decode tiled".into(), t.elapsed().as_secs_f64()));
+        Ok(img)
+    }
+
+    /// The SDXL VAE decoder from `path`, loaded once and kept, with room made for `need` bytes
+    fn vae_decoder(&mut self, path: &Path, need: usize) -> Result<Rc<Decoder>> {
         if self.vae_dec.as_ref().is_some_and(|(p, _)| p != path) {
             self.vae_dec = None;
         }
-        self.make_room(2178 * 64 * 2 * b * h * w, Keep::VaeDec)?;
-        let dec = match &self.vae_dec {
+        self.make_room(need, Keep::VaeDec)?;
+        Ok(match &self.vae_dec {
             Some((p, d)) if p == path => d.clone(),
             _ => {
                 self.vae_dec = None;
@@ -1422,15 +1501,7 @@ impl Engine {
                 self.vae_dec = Some((path.to_path_buf(), d.clone()));
                 d
             }
-        };
-        let img = match dec.decode(z) {
-            Err(e) if ltx_nodes::is_oom(&e) && self.room_after_oom(Keep::VaeDec)? => dec.decode(z)?,
-            r => r?,
-        };
-        self.dev.synchronize()?;
-        self.vram();
-        self.timings.push(("vae decode".into(), t.elapsed().as_secs_f64()));
-        Ok(img)
+        })
     }
 
     /// This model stack's UNet on the card: DynamicVRAM's fold of its LoRAs, or with `classic` the

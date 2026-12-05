@@ -147,6 +147,15 @@ impl Decoder {
 
     /// latents (already divided by the scale factor) -> pixels in [0, 1], f32
     pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
+        // process_output: image.add_(1.0).div_(2.0).clamp_(0.0, 1.0), in f32
+        let x = self.decode_raw(z)?;
+        let x = x.affine(1.0, 1.0)?.broadcast_div(&Tensor::new(2f32, x.device())?)?;
+        Ok(x.clamp(0f32, 1f32)?)
+    }
+
+    /// first_stage_model.decode as ComfyUI calls it, then `.to(float32)`: the decoder's bf16
+    /// output in [-1, 1] before process_output
+    pub fn decode_raw(&self, z: &Tensor) -> Result<Tensor> {
         crate::profile::scope("vae");
         let z = z.to_dtype(DType::BF16)?;
         let mut h = self.conv_in.forward(&self.post_quant.forward(&z)?)?;
@@ -160,11 +169,156 @@ impl Decoder {
             }
         }
         let h = self.conv_out.forward(&self.norm_out.forward_silu(&h)?)?;
-        // process_output: image.add_(1.0).div_(2.0).clamp_(0.0, 1.0), in f32
-        let x = h.to_dtype(DType::F32)?;
-        let x = x.affine(1.0, 1.0)?.broadcast_div(&Tensor::new(2f32, x.device())?)?;
-        Ok(x.clamp(0f32, 1f32)?)
+        Ok(h.to_dtype(DType::F32)?)
     }
+}
+
+/// comfy.utils.tiled_scale_multidim for 2-D tiles, on the host in f32 as ComfyUI blends them on its
+/// intermediate device (the CPU). `x` is (b, c, h, w) row-major; `tile` is (rows, columns) as
+/// tiled_scale(tile_x, tile_y) passes (tile_y, tile_x); `up` scales sizes and positions (8 for a
+/// decode, 1/8 for an encode), each rounded half to even as Python's round. `f(b, y, x, th, tw)`
+/// returns the function's output for that window of batch item `b`, (out_c, oh, ow) row-major.
+/// Each tile's output is weighted by a mask whose first and last `round(overlap * up)` rows and
+/// columns ramp by (t+1)/feather, multiplied in place in ComfyUI's order, and the sums are
+/// divided by the summed masks; an input that fits one tile is the function's output unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn tiled_scale_host(
+    b: usize,
+    h: usize,
+    w: usize,
+    tile: (usize, usize),
+    overlap: usize,
+    up: f64,
+    out_c: usize,
+    f: &mut dyn FnMut(usize, usize, usize, usize, usize) -> Result<Vec<f32>>,
+) -> Result<Vec<f32>> {
+    let rnd = |v: f64| -> usize { v.round_ties_even() as usize };
+    let (oh, ow) = (rnd(h as f64 * up), rnd(w as f64 * up));
+    let mut output = vec![0f32; b * out_c * oh * ow];
+    // range(0, n - overlap, t - overlap) where the input is longer than the tile
+    let positions = |n: usize, t: usize| -> Result<Vec<usize>> {
+        if n <= t {
+            return Ok(vec![0]);
+        }
+        anyhow::ensure!(t > overlap, "tiled_scale: an overlap of {overlap} leaves a tile of {t} no step");
+        Ok((0..n - overlap).step_by(t - overlap).collect())
+    };
+    let feather = rnd(overlap as f64 * up);
+    for bi in 0..b {
+        let out = &mut output[bi * out_c * oh * ow..(bi + 1) * out_c * oh * ow];
+        if h <= tile.0 && w <= tile.1 {
+            let ps = f(bi, 0, 0, h, w)?;
+            anyhow::ensure!(ps.len() == out.len(), "tiled_scale: a tile of {} values for {}", ps.len(), out.len());
+            out.copy_from_slice(&ps);
+            continue;
+        }
+        let mut div = vec![0f32; oh * ow];
+        let (ys, xs) = (positions(h, tile.0)?, positions(w, tile.1)?);
+        for &py in &ys {
+            for &px in &xs {
+                let y0 = py.min(h - overlap);
+                let x0 = px.min(w - overlap);
+                let (th, tw) = (tile.0.min(h - y0), tile.1.min(w - x0));
+                let (uy, ux) = (rnd(y0 as f64 * up), rnd(x0 as f64 * up));
+                let ps = f(bi, y0, x0, th, tw)?;
+                let (ph, pw) = (rnd(th as f64 * up), rnd(tw as f64 * up));
+                anyhow::ensure!(ph * pw * out_c == ps.len(), "tiled_scale: a tile of {} values for {out_c}x{ph}x{pw}", ps.len());
+                // mask.narrow(d, t, 1).mul_(a) and mask.narrow(d, n - 1 - t, 1).mul_(a), rows first
+                let mut mask = vec![1f32; ph * pw];
+                if feather < ph {
+                    for t in 0..feather {
+                        let a = ((t + 1) as f64 / feather as f64) as f32;
+                        for r in [t, ph - 1 - t] {
+                            mask[r * pw..(r + 1) * pw].iter_mut().for_each(|m| *m *= a);
+                        }
+                    }
+                }
+                if feather < pw {
+                    for t in 0..feather {
+                        let a = ((t + 1) as f64 / feather as f64) as f32;
+                        for r in 0..ph {
+                            mask[r * pw + t] *= a;
+                            mask[r * pw + pw - 1 - t] *= a;
+                        }
+                    }
+                }
+                let ly = ph.min(oh - uy);
+                let lx = pw.min(ow - ux);
+                // o.add_(ps_view * mask_view); o_d.add_(mask_view)
+                for c in 0..out_c {
+                    for y in 0..ly {
+                        let o = &mut out[(c * oh + uy + y) * ow + ux..][..lx];
+                        let p = &ps[(c * ph + y) * pw..][..lx];
+                        let m = &mask[y * pw..][..lx];
+                        for i in 0..lx {
+                            o[i] += p[i] * m[i];
+                        }
+                    }
+                }
+                for y in 0..ly {
+                    let d = &mut div[(uy + y) * ow + ux..][..lx];
+                    for (d, m) in d.iter_mut().zip(&mask[y * pw..][..lx]) {
+                        *d += *m;
+                    }
+                }
+            }
+        }
+        // out.div_(out_div)
+        for c in 0..out_c {
+            for (o, d) in out[c * oh * ow..(c + 1) * oh * ow].iter_mut().zip(&div) {
+                *o /= *d;
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// VAE.decode_tiled_ for the SDXL VAE: tiled_scale with tiles of (tile_y * 2, tile_x / 2),
+/// (tile_y / 2, tile_x * 2) and (tile_y, tile_x) latent pixels, summed in that order, divided by
+/// 3.0 and then process_output, all in f32 on the host. `dec(y, x, th, tw, b)` is the decoder's
+/// raw f32 output for a window of batch item b. Returns (b, 3, h * 8, w * 8) row-major.
+pub fn decode_tiled_host(
+    b: usize,
+    h: usize,
+    w: usize,
+    tile_x: usize,
+    tile_y: usize,
+    overlap: usize,
+    dec: &mut dyn FnMut(usize, usize, usize, usize, usize) -> Result<Vec<f32>>,
+) -> Result<Vec<f32>> {
+    let mut sum = tiled_scale_host(b, h, w, (tile_y * 2, tile_x / 2), overlap, 8.0, 3, dec)?;
+    for tile in [(tile_y / 2, tile_x * 2), (tile_y, tile_x)] {
+        let next = tiled_scale_host(b, h, w, tile, overlap, 8.0, 3, dec)?;
+        sum.iter_mut().zip(&next).for_each(|(s, n)| *s += *n);
+    }
+    // / 3.0, then image.add_(1.0).div_(2.0).clamp_(0.0, 1.0)
+    for v in sum.iter_mut() {
+        *v = ((*v / 3.0f32 + 1.0f32) / 2.0f32).clamp(0.0, 1.0);
+    }
+    Ok(sum)
+}
+
+/// VAE.encode_tiled_ for the SDXL VAE: tiled_scale at 1/8 with tiles of (tile_y, tile_x),
+/// (tile_y / 2, tile_x * 2) and (tile_y * 2, tile_x / 2) pixels and `overlap` pixels, added in that
+/// order and divided by 3.0, in f32 on the host. `enc(b, y, x, th, tw)` is the posterior mean for
+/// a window of batch item b. Returns (b, 4, h / 8, w / 8) row-major.
+pub fn encode_tiled_host(
+    b: usize,
+    h: usize,
+    w: usize,
+    tile_x: usize,
+    tile_y: usize,
+    overlap: usize,
+    enc: &mut dyn FnMut(usize, usize, usize, usize, usize) -> Result<Vec<f32>>,
+) -> Result<Vec<f32>> {
+    let mut sum = tiled_scale_host(b, h, w, (tile_y, tile_x), overlap, 0.125, 4, enc)?;
+    for tile in [(tile_y / 2, tile_x * 2), (tile_y * 2, tile_x / 2)] {
+        let next = tiled_scale_host(b, h, w, tile, overlap, 0.125, 4, enc)?;
+        sum.iter_mut().zip(&next).for_each(|(s, n)| *s += *n);
+    }
+    // samples /= 3.0
+    sum.iter_mut().for_each(|v| *v /= 3.0f32);
+    Ok(sum)
 }
 
 /// The SDXL VAE encoder (ldm layout) and quant_conv; returns the posterior's mean, as
@@ -328,4 +482,72 @@ pub fn debug_vae(ckpt: &std::path::Path, refs: &std::path::Path, dev: &candle_co
     let img = dec.decode(&get("ksampler.latent")?)?;
     report("decode (from the KSampler latent)", &img, &get("vae_decode.image")?.permute((0, 3, 1, 2))?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tiled_scale_host;
+
+    /// FNV-1a over the f32s' little-endian bytes, as the reference script hashes them
+    fn fnv(v: &[f32]) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for b in v.iter().flat_map(|x| x.to_le_bytes()) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    /// (i * 37 % 101) / 101 - 0.5 in f32, as torch computes it
+    fn input(n: usize) -> Vec<f32> {
+        (0..n).map(|i| (i * 37 % 101) as f32 / 101.0 - 0.5).collect()
+    }
+
+    /// Against comfy.utils.tiled_scale_multidim on the CPU (ComfyUI 0.39.0, torch 2.11), with a
+    /// function whose output depends on the tile's shape so that the blend shows: an x2 nearest
+    /// upscale, and a 1/8 decimation of the first two channels, each times
+    /// 1 + 0.013 * rows + 0.007 * columns
+    #[test]
+    fn tiled_scale_matches_comfyui() {
+        let x = input(2 * 13 * 17);
+        for ((th, tw), ov, want) in [
+            ((5, 6), 2, 0x5b87d9a9e2c4aeeau64),
+            ((4, 9), 1, 0x8725808fe377f8f9),
+            ((13, 17), 3, 0xf261031678b4857d),
+            ((6, 4), 0, 0xa682a22f352a9a4d),
+        ] {
+            let mut up = |_: usize, y: usize, x0: usize, h: usize, w: usize| -> anyhow::Result<Vec<f32>> {
+                let k = (1.0 + 0.013 * h as f64 + 0.007 * w as f64) as f32;
+                let mut out = Vec::with_capacity(2 * 4 * h * w);
+                for c in 0..2 {
+                    for r in 0..2 * h {
+                        for q in 0..2 * w {
+                            out.push(x[(c * 13 + y + r / 2) * 17 + x0 + q / 2] * k);
+                        }
+                    }
+                }
+                Ok(out)
+            };
+            let got = tiled_scale_host(1, 13, 17, (th, tw), ov, 2.0, 2, &mut up).unwrap();
+            assert_eq!(fnv(&got), want, "tile {th}x{tw}, overlap {ov}");
+        }
+        let x = input(3 * 48 * 40);
+        for ((th, tw), ov, want) in [((16, 24), 8, 0x950f7803d1e24893u64), ((32, 8), 0, 0x5046e31c42ee944c)] {
+            let mut down = |_: usize, y: usize, x0: usize, h: usize, w: usize| -> anyhow::Result<Vec<f32>> {
+                let k = (1.0 + 0.013 * h as f64 + 0.007 * w as f64) as f32;
+                let mut out = vec![];
+                for c in 0..2 {
+                    for r in (0..h).step_by(8) {
+                        for q in (0..w).step_by(8) {
+                            out.push(x[(c * 48 + y + r) * 40 + x0 + q] * k);
+                        }
+                    }
+                }
+                Ok(out)
+            };
+            let got = tiled_scale_host(1, 48, 40, (th, tw), ov, 0.125, 2, &mut down).unwrap();
+            assert_eq!(got.len(), 2 * 6 * 5);
+            assert_eq!(fnv(&got), want, "tile {th}x{tw}, overlap {ov}");
+        }
+    }
 }

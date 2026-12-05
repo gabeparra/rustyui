@@ -29,6 +29,8 @@ pub const UTIL_NODES: &[&str] = &[
     "LoadImageMask",
     "SetLatentNoiseMask",
     "VAEEncodeForInpaint",
+    "VAEDecodeTiled",
+    "VAEEncodeTiled",
     "Canny",
     "DepthAnythingV2Preprocessor",
     "SAM3Segment",
@@ -266,6 +268,33 @@ impl Engine {
                 let (rgba, w, h) = read_rgba(&path)?;
                 let mask: Vec<f32> = rgba.chunks(4).map(|p| p[c] as f32 / 255.0).map(|v| if c == 3 { 1.0 - v } else { v }).collect();
                 vec![Val::Mask(Tensor::from_vec(mask, (1, h, w), &dev)?)]
+            }
+            "VAEDecodeTiled" => {
+                // nodes.py VAEDecodeTiled: the overlap cut to a quarter of the tile when larger, the
+                // sizes in latent pixels; the temporal inputs are for video VAEs only
+                let Val::Latent(l) = self.input(inp, "samples")? else {
+                    bail!("VAEDecodeTiled: only SDXL latents are implemented (not LTX-2.3's)")
+                };
+                anyhow::ensure!(l.z.rank() == 4, "VAEDecodeTiled: only SDXL latents are implemented (not Anima's)");
+                let Val::Vae(path) = self.input(inp, "vae")? else { bail!("VAEDecodeTiled: not a vae") };
+                let tile_size = self.int_arg(inp, "tile_size")?;
+                let mut overlap = self.int_arg(inp, "overlap")?;
+                if tile_size < overlap * 4 {
+                    overlap = tile_size / 4;
+                }
+                anyhow::ensure!(tile_size >= 64, "VAEDecodeTiled: tile_size {tile_size} is below ComfyUI's minimum of 64");
+                vec![Val::Image(self.vae_decode_tiled(&l.z, &path, tile_size / 8, overlap / 8)?)]
+            }
+            "VAEEncodeTiled" => {
+                // nodes.py VAEEncodeTiled: tile_size and overlap in pixels, as encode_tiled takes them;
+                // the temporal inputs are for video VAEs only
+                let Val::Image(img) = self.input(inp, "pixels")? else { bail!("VAEEncodeTiled: not an image") };
+                let Val::Vae(path) = self.input(inp, "vae")? else { bail!("VAEEncodeTiled: not a vae") };
+                let tile = self.int_arg(inp, "tile_size")?;
+                let overlap = self.int_arg(inp, "overlap")?;
+                anyhow::ensure!(tile >= 64, "VAEEncodeTiled: tile_size {tile} is below ComfyUI's minimum of 64");
+                let nhwc = self.image_nhwc(inp, "pixels")?;
+                vec![Val::Latent(Latent::new(self.vae_encode_tiled(&img, nhwc, &path, tile, overlap)?))]
             }
             "VAEEncodeForInpaint" => {
                 // nodes.py: the mask stretched to the picture (F.interpolate bilinear), both cut to a

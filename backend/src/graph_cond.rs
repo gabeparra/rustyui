@@ -17,6 +17,9 @@ pub const COND_NODES: &[&str] = &[
     "MaskToImage",
     "ImageToMask",
     "InvertMask",
+    "ThresholdMask",
+    "CropMask",
+    "ImageColorToMask",
     "CreateHookLora",
     "CreateHookLoraModelOnly",
     "CombineHooks2",
@@ -174,6 +177,47 @@ impl Engine {
                     other => bail!("ImageToMask: channel {other} is not one an RGB picture has"),
                 };
                 vec![Val::Mask(img.narrow(1, c, 1)?.squeeze(1)?.contiguous()?)]
+            }
+            "ThresholdMask" => {
+                // (mask > value).float(): the value rounded to f32 first, as torch compares a float
+                // tensor with a Python float
+                let m = self.mask_in(inp, "mask", class)?;
+                let v = self.float_arg(inp, "value")? as f32;
+                let dims = m.dims().to_vec();
+                let mv: Vec<f32> = m.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                let out: Vec<f32> = mv.iter().map(|&x| if x > v { 1.0 } else { 0.0 }).collect();
+                vec![Val::Mask(Tensor::from_vec(out, dims, m.device())?)]
+            }
+            "CropMask" => {
+                // mask.reshape((-1, h, w))[:, y:y + height, x:x + width], the slice cut at the edges
+                let m = self.mask_in(inp, "mask", class)?;
+                let (x, y) = (self.int_arg(inp, "x")?, self.int_arg(inp, "y")?);
+                let (cw, ch) = (self.int_arg(inp, "width")?, self.int_arg(inp, "height")?);
+                let (h, w) = (m.dim(m.rank() - 2)?, m.dim(m.rank() - 1)?);
+                let m = m.reshape(((), h, w))?;
+                let (y0, x0) = (y.min(h), x.min(w));
+                let (y1, x1) = ((y + ch).min(h), (x + cw).min(w));
+                anyhow::ensure!(y1 > y0 && x1 > x0, "CropMask: the crop leaves no pixels of a {w}x{h} mask");
+                vec![Val::Mask(m.narrow(1, y0, y1 - y0)?.narrow(2, x0, x1 - x0)?.contiguous()?)]
+            }
+            "ImageColorToMask" => {
+                // round(clamp(image, 0, 1) * 255) as integers (half to even), packed as
+                // (r << 16) + (g << 8) + b, and 1.0 where that is `color`
+                let Val::Image(img) = self.input(inp, "image")? else { bail!("ImageColorToMask: image is not an image") };
+                let color = self.arg(inp, "color")?.as_i64().context("ImageColorToMask: color is not a whole number")?;
+                let (b, c, h, w) = img.dims4()?;
+                anyhow::ensure!(c == 3, "ImageColorToMask: a picture with {c} channels is not implemented yet");
+                let v: Vec<f32> = img.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                let q = |x: f32| -> i64 { (x.clamp(0.0, 1.0) * 255.0f32).round_ties_even() as i64 };
+                let mut out = Vec::with_capacity(b * h * w);
+                for i in 0..b {
+                    let plane = |ch: usize, j: usize| v[(i * 3 + ch) * h * w + j];
+                    for j in 0..h * w {
+                        let packed = (q(plane(0, j)) << 16) + (q(plane(1, j)) << 8) + q(plane(2, j));
+                        out.push(if packed == color { 1f32 } else { 0f32 });
+                    }
+                }
+                vec![Val::Mask(Tensor::from_vec(out, (b, h, w), img.device())?)]
             }
             "InvertMask" => {
                 // 1.0 - mask

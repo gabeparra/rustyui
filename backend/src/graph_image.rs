@@ -29,6 +29,7 @@ pub const IMAGE_NODES: &[&str] = &[
     "PrimitiveBoolean",
     "LatentComposite",
     "ImageCompositeMasked",
+    "LatentCompositeMasked",
     "ImagePadForOutpaint",
     "LatentFlip",
     "LatentRotate",
@@ -67,6 +68,56 @@ fn zip_f32(a: &Tensor, b: &Tensor, dev: &Device, f: impl Fn(f32, f32) -> f32) ->
     let av: Vec<f32> = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
     let bv: Vec<f32> = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
     Ok(Tensor::from_vec(av.iter().zip(&bv).map(|(&x, &y)| f(x, y)).collect::<Vec<f32>>(), a.dims(), dev)?)
+}
+
+/// comfy_extras/nodes_mask.py composite() on (b, c, h, w) f32 values: `src` (resized to `dst` by
+/// F.interpolate bilinear with `resize`, then repeated to its batch) pasted at (x, y) // `mult`
+/// through `mask` (bilinear to the source's size and repeated to the batch, or ones), as
+/// mask * source + (1 - mask) * destination with each product rounded
+fn composite(dst: &Tensor, src: &Tensor, x: usize, y: usize, mask: Option<&Tensor>, mult: usize, resize: bool) -> Result<Vec<f32>> {
+    let (b, c, h, w) = dst.dims4()?;
+    let (sb, _, sh0, sw0) = src.dims4()?;
+    let mut d: Vec<f32> = dst.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    let mut sv: Vec<f32> = src.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    let (mut sh, mut sw) = (sh0, sw0);
+    if resize {
+        let mut out = Vec::with_capacity(sb * c * h * w);
+        for i in 0..sb {
+            out.extend(bilinear_planes(&sv[i * c * sh * sw..(i + 1) * c * sh * sw], c, sh, sw, h, w));
+        }
+        (sv, sh, sw) = (out, h, w);
+    }
+    let sv = repeat_to_batch(&sv, c * sh * sw, b);
+    // x = max(-sw * mult, min(x, w * mult)) and left = x // mult, for x of at least 0
+    let (x, y) = (x.min(w * mult) / mult, y.min(h * mult) / mult);
+    let mv: Vec<f32> = match mask {
+        Some(m) => {
+            let (mh, mw) = (m.dim(m.rank() - 2)?, m.dim(m.rank() - 1)?);
+            let v: Vec<f32> = m.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+            let n = v.len() / (mh * mw);
+            let mut out = Vec::with_capacity(n * sh * sw);
+            for i in 0..n {
+                out.extend(bilinear_planes(&v[i * mh * mw..(i + 1) * mh * mw], 1, mh, mw, sh, sw));
+            }
+            repeat_to_batch(&out, sh * sw, b)
+        }
+        None => vec![1f32; b * sh * sw],
+    };
+    let (vh, vw) = ((h - y).min(sh), (w - x).min(sw));
+    for i in 0..b {
+        for ch in 0..c {
+            for r in 0..vh {
+                for q in 0..vw {
+                    let m = mv[(i * sh + r) * sw + q];
+                    let a = m * sv[((i * c + ch) * sh + r) * sw + q];
+                    let p = &mut d[((i * c + ch) * h + y + r) * w + x + q];
+                    let bb = (1.0f32 - m) * *p;
+                    *p = a + bb;
+                }
+            }
+        }
+    }
+    Ok(d)
 }
 
 /// comfy.utils.repeat_to_batch_size for (n, ...) values `per` long each: the first `b` items,
@@ -356,65 +407,38 @@ impl Engine {
                 // samples_to.copy(): its noise mask and batch_index go on
                 vec![Val::Latent(to_l.with(Tensor::from_vec(s, (b, c, th, tw), &dev)?))]
             }
-            "ImageCompositeMasked" => {
-                // comfy_extras/nodes_mask.py composite() with multiplier 1: the source (stretched
-                // to the destination by F.interpolate bilinear with resize_source) pasted at (x, y)
-                // through the mask (bilinear to the source's size, or ones), each part's product
-                // rounded, then summed, in f32 as on ComfyUI's CPU pictures
-                let dst = image(self, "destination")?;
-                let src = image(self, "source")?;
+            "ImageCompositeMasked" | "LatentCompositeMasked" => {
+                // comfy_extras/nodes_mask.py composite(), multiplier 1 for pictures and 8 for SDXL
+                // latents: the source (stretched to the destination by F.interpolate bilinear with
+                // resize_source) pasted at (x, y) // multiplier through the mask (bilinear to the
+                // source's size, or ones), each part's product rounded, then summed, in f32 as on
+                // ComfyUI's CPU tensors. The latent node keeps the destination's other keys.
+                let latent = class == "LatentCompositeMasked";
+                let (dst, src, to_l) = if latent {
+                    let d = self.sdxl_latent(inp, "destination", class)?;
+                    (d.z.clone(), self.sdxl_latent(inp, "source", class)?.z, Some(d))
+                } else {
+                    (image(self, "destination")?, image(self, "source")?, None)
+                };
                 let (x, y) = (self.int_arg(inp, "x")?, self.int_arg(inp, "y")?);
                 let resize = self.flag_arg(inp, "resize_source")?;
                 let mask = match inp.get("mask") {
                     Some(Value::Array(_)) => match self.input(inp, "mask")? {
                         Val::Mask(m) => Some(m),
-                        _ => bail!("ImageCompositeMasked: mask is not a mask"),
+                        _ => bail!("{class}: mask is not a mask"),
                     },
                     _ => None,
                 };
-                let (b, dc, h, w) = dst.dims4()?;
-                let (sb, sc, sh0, sw0) = src.dims4()?;
-                anyhow::ensure!(dc == 3 && sc == 3, "ImageCompositeMasked: pictures with an alpha channel are not implemented yet");
-                let mut d: Vec<f32> = dst.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-                let mut sv: Vec<f32> = src.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-                let (mut sh, mut sw) = (sh0, sw0);
-                if resize {
-                    let mut out = Vec::with_capacity(sb * 3 * h * w);
-                    for i in 0..sb {
-                        out.extend(bilinear_planes(&sv[i * 3 * sh * sw..(i + 1) * 3 * sh * sw], 3, sh, sw, h, w));
-                    }
-                    (sv, sh, sw) = (out, h, w);
+                let (b, c, h, w) = dst.dims4()?;
+                let (_, sc, _, _) = src.dims4()?;
+                anyhow::ensure!(c == sc, "{class}: a source of {sc} channels into a destination of {c}");
+                anyhow::ensure!(latent || c == 3, "ImageCompositeMasked: pictures with an alpha channel are not implemented yet");
+                let out = composite(&dst, &src, x, y, mask.as_ref(), if latent { 8 } else { 1 }, resize)?;
+                let out = Tensor::from_vec(out, (b, c, h, w), &dev)?;
+                match to_l {
+                    Some(l) => vec![Val::Latent(l.with(out))],
+                    None => vec![Val::Image(out)],
                 }
-                let sv = repeat_to_batch(&sv, 3 * sh * sw, b);
-                let (x, y) = (x.min(w), y.min(h));
-                let mv: Vec<f32> = match &mask {
-                    Some(m) => {
-                        let (mh, mw) = (m.dim(m.rank() - 2)?, m.dim(m.rank() - 1)?);
-                        let v: Vec<f32> = m.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-                        let n = v.len() / (mh * mw);
-                        let mut out = Vec::with_capacity(n * sh * sw);
-                        for i in 0..n {
-                            out.extend(bilinear_planes(&v[i * mh * mw..(i + 1) * mh * mw], 1, mh, mw, sh, sw));
-                        }
-                        repeat_to_batch(&out, sh * sw, b)
-                    }
-                    None => vec![1f32; b * sh * sw],
-                };
-                let (vh, vw) = ((h - y).min(sh), (w - x).min(sw));
-                for i in 0..b {
-                    for ch in 0..3 {
-                        for r in 0..vh {
-                            for q in 0..vw {
-                                let m = mv[(i * sh + r) * sw + q];
-                                let a = m * sv[((i * 3 + ch) * sh + r) * sw + q];
-                                let p = &mut d[((i * 3 + ch) * h + y + r) * w + x + q];
-                                let bb = (1.0f32 - m) * *p;
-                                *p = a + bb;
-                            }
-                        }
-                    }
-                }
-                vec![Val::Image(Tensor::from_vec(d, (b, 3, h, w), &dev)?)]
             }
             "ImagePadForOutpaint" => {
                 // nodes.py: the picture on a canvas of 0.5 grown by left, top, right and bottom,

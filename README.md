@@ -2,7 +2,7 @@
 
 # rustyui
 
-**A ComfyUI-compatible diffusion engine, written in Rust on [candle](https://github.com/huggingface/candle).**
+**ComfyUI's engine, rebuilt in Rust on [candle](https://github.com/huggingface/candle). Same pixels, aiming to be faster.**
 
 [![CI](https://github.com/gabeparra/rustyui/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gabeparra/rustyui/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)

@@ -388,6 +388,10 @@ impl Esrgan {
                 }
                 self.tail_plan.set(DensePlan::Standard);
                 comparison = Some(finish_bands(&h, u, &self.hr, &self.last)?);
+                // The reference path needs two full 1 GiB feature maps.
+                // Let the stream retire the band workspaces before allocating
+                // those maps. Only the first checked tile pays for this wait.
+                h.device().synchronize()?;
             }
             let wide = crate::kernels::upsample2x(&h)?;
             drop(h);
@@ -402,6 +406,7 @@ impl Esrgan {
         stage(k + 1, &h)?;
         let out = run_conv(&self.last, &h, nhwc)?;
         if let Some(banded) = comparison {
+            drop(h);
             if crate::kernels::same_bits(&out, &banded)? {
                 self.tail_plan.set(DensePlan::Tuned);
                 eprintln!("[engine] checked full ESRGAN RGB tile against 512-row bands");

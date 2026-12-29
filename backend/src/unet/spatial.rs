@@ -1,8 +1,8 @@
 //! Optional layout for the SDXL UNet's stride-one 3×3 convolutions.
 //!
-//! A filter can be repacked once, before either address has been used by a
-//! captured graph. Later shapes that need the original layout use a device
-//! transpose into a temporary. Each CUDA graph retains its weight addresses.
+//! Arrange filters alongside the other model weights. Allocating persistent
+//! filters during the first pass can strand activation memory in the CUDA
+//! pool until the UNet is parked. Once used, their addresses stay stable.
 use super::{conv, nearest_to, Conv2d, DType, GroupNorm, Result, Source, Tensor};
 use crate::kernels::{self, After};
 use crate::model::ShapeChecks;
@@ -10,7 +10,8 @@ use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
-    Pending,
+    // Channels last, with the first usage still to be decided.
+    Prepared,
     Planes,
     ChannelsLast,
 }
@@ -30,28 +31,44 @@ impl SpatialConv {
         } else {
             None
         };
-        Ok(Self::new(layer, choice))
+        Self::new(layer, choice)
     }
 
     pub(super) fn candidate(&self) -> bool {
         self.layout.get() != Layout::Planes
     }
 
-    fn new(layer: Conv2d, choice: Option<ShapeChecks>) -> Self {
-        let eligible = choice.is_some() && layer.stride == 1 && layer.padding == 1 && layer.w.dims()[2..] == [3, 3] && layer.b.is_some();
-        Self {
-            weight: RefCell::new(layer.w),
-            bias: layer.b,
-            layout: Cell::new(if eligible { Layout::Pending } else { Layout::Planes }),
-            checked: choice,
-        }
+    fn new(layer: Conv2d, choice: Option<ShapeChecks>) -> Result<Self> {
+        let w = layer.w;
+        let eligible = choice.is_some()
+            && layer.stride == 1
+            && layer.padding == 1
+            && layer.b.is_some()
+            && w.dtype() == DType::F16
+            && w.device().is_cuda()
+            && w.is_contiguous()
+            && matches!(w.dims(),[_,ci,3,3] if *ci!=0 && ci.is_multiple_of(32));
+        let (weight, layout) = if eligible {
+            let (co, ci, _, _) = w.dims4()?;
+            let packed = kernels::planes_to_tokens(&w)?.reshape((co, 3, 3, ci))?;
+            (packed, Layout::Prepared)
+        } else {
+            (w, Layout::Planes)
+        };
+        Ok(Self { weight: RefCell::new(weight), bias: layer.b, layout: Cell::new(layout), checked: choice })
+    }
+
+    fn capturing(w: &Tensor) -> Result<bool> {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+        let candle_core::Device::Cuda(dev) = w.device() else { return Ok(false) };
+        Ok(dev.cuda_stream().capture_status()? != CU_STREAM_CAPTURE_STATUS_NONE)
     }
 
     // Padding for these layers is always one for 3x3. Keep other filter
     // widths intact on the ordinary path as well.
     fn reference(&self) -> Result<Conv2d> {
         let w = self.weight.borrow();
-        let w = if self.layout.get() == Layout::ChannelsLast {
+        let w = if self.candidate() {
             let (out, h, k, channels) = w.dims4()?;
             kernels::tokens_to_planes(&w.reshape((out, h * k, channels))?, h, k, None)?
         } else {
@@ -61,11 +78,19 @@ impl SpatialConv {
     }
 
     pub(super) fn planes(&self) -> Result<Conv2d> {
-        // This fallback may be part of a captured graph. Never replace its weights.
-        if self.layout.get() == Layout::Pending {
-            self.layout.set(Layout::Planes);
+        let layer = self.reference()?;
+        if self.layout.get() == Layout::Prepared {
+            // Keep a planar filter permanently on a first-use fallback.
+            // In a capture even the conversion reads the packed address,
+            // so that address must remain valid for subsequent replays.
+            if Self::capturing(&layer.w)? {
+                self.layout.set(Layout::ChannelsLast);
+            } else {
+                *self.weight.borrow_mut() = layer.w.clone();
+                self.layout.set(Layout::Planes);
+            }
         }
-        self.reference()
+        Ok(layer)
     }
 
     /// The two input transforms are group normalization plus SiLU and
@@ -92,14 +117,9 @@ impl SpatialConv {
         {
             return Ok(None);
         }
-        // Never start a host check or repack persistent weights inside
-        // a capture, even when the caller has already cached attention.
-        if known.is_none() || self.layout.get() == Layout::Pending {
-            use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
-            let candle_core::Device::Cuda(dev) = x.device() else { return Ok(None) };
-            if dev.cuda_stream().capture_status()? != CU_STREAM_CAPTURE_STATUS_NONE {
-                return Ok(None);
-            }
+        // A new size must be checked outside graph capture.
+        if known.is_none() && Self::capturing(x)? {
+            return Ok(None);
         }
         let reference = if known.is_none() {
             let input = if let Some(g) = norm { g.forward_silu(x)? } else { nearest_to(x, oh, ow)? };
@@ -113,14 +133,7 @@ impl SpatialConv {
         } else {
             kernels::expand_tokens(x)?
         };
-        let packed = if self.layout.get() == Layout::Pending {
-            let filter = self.weight.borrow();
-            let (out, input, _, _) = filter.dims4()?;
-            kernels::planes_to_tokens(&filter)?.reshape((out, 3, 3, input))?
-        } else {
-            self.weight.borrow().clone()
-        };
-        let raw = kernels::unet_convolution(&t, oh, ow, &packed, up)?;
+        let raw = kernels::unet_convolution(&t, oh, ow, &self.weight.borrow(), up)?;
         drop(t);
         let Some(y) = raw else {
             choices.borrow_mut().insert(shape, false);
@@ -136,10 +149,7 @@ impl SpatialConv {
                 eprintln!("[engine] SDXL layout {:?} to {} channels", shape, y.dim(2)?);
             }
         }
-        if self.layout.get() == Layout::Pending {
-            *self.weight.borrow_mut() = packed;
-            self.layout.set(Layout::ChannelsLast);
-        }
+        self.layout.set(Layout::ChannelsLast);
         Ok(kernels::nhwc_to_planes(&y, oh, ow, bias, &after)?)
     }
 
@@ -162,7 +172,7 @@ mod tests {
     #[test]
     fn unsupported_filter_keeps_the_original_layout() -> Result<()> {
         let w = Tensor::ones((2, 3, 1, 1), DType::F32, &Device::Cpu)?;
-        let c = SpatialConv::new(Conv2d { w: w.clone(), b: None, padding: 0, stride: 1 }, Some(ShapeChecks::default()));
+        let c = SpatialConv::new(Conv2d { w: w.clone(), b: None, padding: 0, stride: 1 }, Some(ShapeChecks::default()))?;
         assert!(!c.candidate());
         assert_eq!(c.planes()?.w.id(), w.id());
         Ok(())
@@ -188,8 +198,16 @@ mod tests {
             let conv = Conv2d { w: noise(&[c, c, 3, 3], 0.02)?, b: Some(noise(&[c], 0.4)?), stride: 1, padding: 1 };
             let layer =
                 || SpatialConv::new(Conv2d { w: conv.w.clone(), b: conv.b.clone(), stride: 1, padding: 1 }, Some(ShapeChecks::default()));
-            let normal = layer();
-            let up = layer();
+            let normal = layer()?;
+            let up = layer()?;
+            let fallback = layer()?;
+            assert_eq!(fallback.layout.get(), Layout::Prepared);
+            assert!(kernels::same_bits(&fallback.reference()?.w, &conv.w)?);
+            let planar = fallback.planes()?;
+            assert!(kernels::same_bits(&planar.w, &conv.w)?);
+            assert_eq!(fallback.layout.get(), Layout::Planes);
+            assert_eq!(fallback.planes()?.w.id(), planar.w.id());
+            let original = normal.weight.borrow().id();
             for (height, width) in [(h, w), (h, w), (64, 64)] {
                 let x = noise(&[2, c, height, width], 2.0)?;
                 let e = noise(&[2, c, 1, 1], 0.8)?;
@@ -198,6 +216,8 @@ mod tests {
                 let want = conv.forward_plus(&input, &e)?;
                 let y = match normal.fused(&x, Some(&g), After::Embedding(&e))? {
                     Some(t) => {
+                        assert_eq!(normal.weight.borrow().id(), original);
+                        assert_eq!(normal.layout.get(), Layout::ChannelsLast);
                         used += 1;
                         t
                     }

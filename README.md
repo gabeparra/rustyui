@@ -540,6 +540,12 @@ step count and guidance unchanged.
 These options are independent. On an unsupported stack, layout tuning keeps the
 standard kernels.
 
+During the initial load, `--tuned-unet` groups eligible half-precision
+matrices into 64 MiB buffers. Their storage stays separate from temporary
+LoRA products. The worker also lays out eligible convolution filters before
+the first forward pass. It keeps the original parked weights in host RAM.
+Restoring a parked stack skips matrix grouping.
+
 The optional UNet layout targets stride-one 3×3 convolutions in SDXL residual
 and upsample blocks. It requires cuDNN 9.19.0 on an RTX 4090 or RTX 4070 Ti SUPER.
 It checks the first raw half-precision result for each layer and batch geometry

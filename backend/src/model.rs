@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod buffers;
 mod prefetch;
 pub(crate) use prefetch::Prefetch;
 
@@ -449,6 +450,7 @@ pub struct Patching<'a> {
     #[cfg(feature = "fused-geglu")]
     pub(crate) activation: Option<crate::kernels::projection::Lookup>,
     pub tuned_unet: bool,
+    pub(crate) initial: RefCell<buffers::WeightBuffers>,
     /// Fold the LoRAs as the classic ModelPatcher does, which a sampler swaps to when any
     /// conditioning has hooks (CFGGuider.inner_set_conds' non-dynamic delegate, a second copy of
     /// the model loaded from the file): up and down cast to f32, their mm in f32, the product scaled
@@ -522,6 +524,11 @@ impl Source<'_> {
         }
         if let Some(r) = self.patching.record {
             r.borrow_mut().insert(name.to_string(), t.clone());
+        }
+        // An ordinary restored stack has no temporary LoRA products.
+        // Its early return above reloads the already folded weights.
+        if self.patching.tuned_unet && !self.patching.classic && self.patching.record.is_none() {
+            return Ok(Some(self.patching.initial.borrow_mut().store(t)?));
         }
         Ok(Some(t))
     }

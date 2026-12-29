@@ -14,6 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod prefetch;
+pub(crate) use prefetch::Prefetch;
+
 pub struct File {
     st: MmapedSafetensors,
     pub path: PathBuf,

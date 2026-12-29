@@ -249,6 +249,40 @@ mod tests {
 
     #[test]
     #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_attention_tiles_preserve_flash_output() -> Result<()> {
+        let dev = candle_core::Device::new_cuda(0)?;
+        // Each head is independent. Padding with unused heads selects
+        // the regular 128 x 128 kernel on the same Q, K and V. These
+        // shapes have enough queries or too few keys for a key split.
+        for (batch, heads, nq, nk) in [(1, 10, 113, 77), (2, 20, 988, 77), (2, 10, 3952, 77), (2, 20, 988, 988), (2, 20, 1024, 1024)] {
+            let width = heads * 64;
+            let mut seed = 0xb8c46u32;
+            let mut input = |rows| -> Result<Tensor> {
+                let values: Vec<_> = (0..batch * rows * width)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        half::f16::from_f32((seed as i32) as f32 / 805306368.0)
+                    })
+                    .collect();
+                Tensor::from_vec(values, (batch, rows, width), &dev)
+            };
+            let (q, k, v) = (input(nq)?, input(nk)?, input(nk)?);
+            let pad = |t: &Tensor| -> Result<Tensor> {
+                let extra = Tensor::zeros((batch, t.dim(1)?, 32 * 64 - width), DType::F16, &dev)?;
+                Tensor::cat(&[t, &extra], 2)
+            };
+            let reference = attention(&pad(&q)?, &pad(&k)?, &pad(&v)?, 32, None)?.narrow(2, 0, width)?.contiguous()?;
+            let actual = attention(&q, &k, &v, heads, None)?;
+            let values = |t: Tensor| t.flatten_all()?.to_vec1::<half::f16>();
+            assert_eq!(actual.dims(), reference.dims());
+            let equal = values(reference)?.iter().zip(values(actual)?).all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(equal, "batch={batch} heads={heads} queries={nq} keys={nk}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
     fn sdxl_cuda_split_attention_combines_both_key_tiles() -> Result<()> {
         let dev = candle_core::Device::new_cuda(0)?;
         // Eight heads trigger a split on both Ada cards. Twenty heads

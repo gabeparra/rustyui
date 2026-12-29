@@ -24,6 +24,25 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
       if (params.d == 128) return rustyui_splitkv_bf16_hdim128(params, stream);
   }
   if (!params.is_causal && params.block_table == nullptr && params.num_splits <= 1) {
+      // Plain SDXL attention, fixed lengths and full FP16 heads. A CLIP
+      // context fits in one tile of 80 keys. Only the masked tail changes.
+      // The dropout and probability stores require a multiple of 32 keys
+      // and must be compiled out for this inference-only tile.
+      if (!params.is_bf16 && params.d == 64 && params.h == params.h_k &&
+          (params.h == 10 || params.h == 20) && params.b <= 2 &&
+          !params.cu_seqlens_q && !params.cu_seqlens_k && !params.mm_prefix_ranges &&
+          params.window_size_left < 0 && params.window_size_right < 0 &&
+          params.p_dropout == 1.f && !params.p_ptr && !params.alibi_slopes_ptr && params.softcap == 0.f) {
+          if (params.seqlen_k == 77) {
+              return run_flash_fwd<Flash_fwd_kernel_traits<64, 64, 80, 4>, false, false>(params, stream);
+          }
+          // Give small self-attention grids more query blocks without
+          // changing the 128-key tile or the order of the reductions.
+          if (params.seqlen_q == params.seqlen_k && params.seqlen_q <= 1280 &&
+              params.b * params.h * ((params.seqlen_q + 127) / 128) <= 3 * get_num_sm(get_current_device())) {
+              return run_flash_fwd<Flash_fwd_kernel_traits<64, 64, 128, 4>, false, false>(params, stream);
+          }
+      }
       if (!params.is_bf16 && params.d <= 64) return run_mha_fwd_<cutlass::half_t, 64, false>(params, stream);
       if (params.is_bf16 && params.d <= 32) return run_mha_fwd_<cutlass::bfloat16_t, 32, false>(params, stream);
       if (params.is_bf16 && params.d <= 64) return run_mha_fwd_<cutlass::bfloat16_t, 64, false>(params, stream);

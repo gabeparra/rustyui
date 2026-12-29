@@ -215,6 +215,58 @@ __device__ void group_norm_apply(const T *x, T *y, const T *gamma, const T *beta
     for (int i = i0; i < i0 + 8 && i < HW; i++) yp[i] = group_norm_value<T>(xp[i], mean, rstd, ga, be, silu);
 }
 
+// SDXL transformers switch between (B, C, HW) and (B, HW, C). A tile
+// covers 32 channels and 128 positions. The padding keeps the transpose
+// aligned for groups of four half values. The Rust launcher checks HW,
+// start offsets and channels before choosing these two kernels.
+extern "C" __global__ void group_norm_tokens_f16(const __half *x, __half *y, const __half *gamma,
+                                                const __half *beta, const float *stats, int C, int HW, int G) {
+    __shared__ __align__(8) __half tile[32][132];
+    const int channel = blockIdx.y * 32, first = blockIdx.x * 128, batch = blockIdx.z;
+    const int tx = threadIdx.x, ty = threadIdx.y, pos = first + tx * 4;
+    if (pos < HW) {
+#pragma unroll
+        for (int i = ty; i < 32; i += 8) {
+            const int c = channel + i, row = batch * G + c / (C / G);
+            const auto v = vload(x + ((long)batch * C + c) * HW + pos);
+            const float mean = stats[2 * row], rstd = stats[2 * row + 1];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                tile[i][tx * 4 + j] = group_norm_value(v.v[j], mean, rstd, to_f(gamma[c]), to_f(beta[c]), 0);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = ty; j < 128; j += 8) {
+        if (first + j < HW) y[((long)batch * HW + first + j) * C + channel + tx] = tile[tx][j];
+    }
+}
+
+extern "C" __global__ void tokens_to_planes_tile_f16(const __half *t, const __half *r, __half *out,
+                                                    int B, int C, int HW, int has_r) {
+    __shared__ __align__(8) __half tile[32][132];
+    const int channel = blockIdx.y * 32, first = blockIdx.x * 128, batch = blockIdx.z;
+    const int tx = threadIdx.x, ty = threadIdx.y, pos = first + tx * 4;
+#pragma unroll
+    for (int j = ty; j < 128; j += 8) {
+        if (first + j < HW) tile[tx][j] = t[((long)batch * HW + first + j) * C + channel + tx];
+    }
+    __syncthreads();
+    if (pos >= HW) return;
+#pragma unroll
+    for (int i = ty; i < 32; i += 8) {
+        const long at = ((long)batch * C + channel + i) * HW + pos;
+        auto v = vload(&tile[i][tx * 4]);
+        if (has_r) {
+            const auto residual = vload(r + at);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v.v[j] = from_f<__half>(to_f(v.v[j]) + to_f(residual.v[j]));
+        }
+        vstore(out + at, v);
+    }
+}
+
 // GEGLU: h = [value | gate] on the last dim -> value * gelu(gate), exact (erf) GELU,
 // each step rounded to T as PyTorch's separate gelu and mul kernels round.
 template <typename T> __device__ __forceinline__ T geglu_value(T value, T gate) {
@@ -250,6 +302,25 @@ __device__ void geglu8(const T *h, T *y, long rows, int half) {
         for (int j = 0; j < 4; j++) o.v[j] = geglu_value<T>(a.v[j], g.v[j]);
         vstore(yo + k, o);
     }
+}
+
+// The value and gate halves are aligned to 16 bytes. Use one vector
+// load per half, retaining the same rounded GELU and multiplication.
+struct alignas(16) Half8 {
+    __half v[8];
+};
+
+extern "C" __global__ void geglu128_f16(const __half *h, __half *y, long rows, int half) {
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x, per = half / 8;
+    const unsigned row = t / per;
+    if (row >= rows) return;
+    const auto *chunks = reinterpret_cast<const Half8 *>(h);
+    const Half8 values = chunks[t + (long)row * per];
+    const Half8 gates = chunks[t + (long)(row + 1) * per];
+    Half8 out;
+#pragma unroll
+    for (int i = 0; i < 8; i++) out.v[i] = geglu_value(values.v[i], gates.v[i]);
+    reinterpret_cast<Half8 *>(y)[t] = out;
 }
 
 #define INSTANTIATE(T, SUFFIX)                                                                          \
@@ -1885,9 +1956,8 @@ template <typename T> __device__ void tokens_to_planes(const T *t, const T *r, T
     }
 }
 
-// Nearest-neighbour upsampling by two each way, x (planes, H, W) -> y (planes, 2H, 2W): every value
-// to a 2x2 square. A block row per plane; a thread takes four neighbouring values and writes each as
-// two pairs.
+// Nearest-neighbour expansion from (planes, H, W) to (planes, 2H, 2W).
+// An aligned thread copies eight input bytes to two rows of sixteen bytes.
 template <typename T> struct alignas(2 * sizeof(T)) Vec2 {
     T v[2];
 };
@@ -1895,11 +1965,31 @@ template <typename T> __device__ void upsample2x(const T *x, T *y, int H, int W)
     const int p = blockIdx.y, hw = H * W;
     const T *xp = x + (long)p * hw;
     T *yp = y + (long)p * 4 * hw;
-    const int i0 = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    constexpr int count = 8 / sizeof(T);
+    const int i0 = (blockIdx.x * blockDim.x + threadIdx.x) * count;
     if (i0 >= hw) return;
+    // Whole packs per row guarantee that this group cannot cross a row
+    // or run off the end, including in the final, partially filled block.
+    if (W % count == 0 && (uintptr_t)xp % 8 == 0 && (uintptr_t)yp % 16 == 0) {
+        struct alignas(8) Input { T v[count]; };
+        struct alignas(16) Output { T v[2 * count]; };
+        const Input in = *reinterpret_cast<const Input *>(xp + i0);
+        Output out;
+#pragma unroll
+        for (int j = 0; j < count; ++j) {
+            out.v[2 * j] = in.v[j];
+            out.v[2 * j + 1] = in.v[j];
+        }
+        T *row = yp + 2 * (i0 + (i0 / W) * W);
+        *reinterpret_cast<Output *>(row) = out;
+        *reinterpret_cast<Output *>(row + 2 * W) = out;
+        return;
+    }
+
+    // Odd widths and shifted views can split one group between rows.
     int r = i0 / W, c = i0 - r * W;
     const bool pairs = ((uintptr_t)yp % (2 * sizeof(T))) == 0;
-    for (int i = i0; i < i0 + 4 && i < hw; i++) {
+    for (int i = i0; i < i0 + count && i < hw; i++) {
         const T v = xp[i];
         T *o = yp + (long)(2 * r) * (2 * W) + 2 * c;
         if (pairs) {

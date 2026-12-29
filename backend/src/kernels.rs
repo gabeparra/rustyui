@@ -1,28 +1,72 @@
-//! Launching kernels/ops.cu from candle (compiled to PTX by build.rs).
+//! Launching kernels/ops.cu from candle (compiled by build.rs).
 
 use candle_core::backend::BackendStorage;
 use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 use candle_core::cuda_backend::WrapErr;
 use candle_core::{CudaDevice, CudaStorage, CustomOp1, CustomOp2, CustomOp3, DType, Layout, Result, Shape, Tensor};
 
+#[cfg(not(feature = "precompile-sdxl"))]
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/ops.ptx"));
 /// kernels/ck.cu: comfy_kitchen's own kernels, built with its flags
+#[cfg(not(feature = "precompile-sdxl"))]
 const CK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/ck.ptx"));
+
+// Convert to the driver's owned buffer on a module cache miss only.
+#[cfg(feature = "precompile-sdxl")]
+#[derive(Clone, Copy)]
+struct Fatbin(&'static [u8]);
+
+#[cfg(feature = "precompile-sdxl")]
+impl From<Fatbin> for candle_core::cuda_backend::cudarc::nvrtc::Ptx {
+    fn from(image: Fatbin) -> Self {
+        Self::from_binary(image.0.to_vec())
+    }
+}
+
+#[cfg(feature = "precompile-sdxl")]
+const PTX: Fatbin = Fatbin(include_bytes!(concat!(env!("OUT_DIR"), "/ops.fatbin")));
+#[cfg(feature = "precompile-sdxl")]
+const CK_PTX: Fatbin = Fatbin(include_bytes!(concat!(env!("OUT_DIR"), "/ck.fatbin")));
+
+include!("../sdxl_modules.rs");
+
+/// Keep module loading lazy. Other GPUs, different host/target PTX and
+/// driver load failures all keep the ordinary PTX path.
+#[cfg(feature = "precompile-sdxl")]
+pub(crate) fn register_sdxl(dev: &CudaDevice) {
+    use candle_core::cuda_backend::kernels;
+    let Ok((major, minor)) = dev.cuda_stream().context().compute_capability() else { return };
+    let sm = (major * 10 + minor).to_string();
+    macro_rules! entry {
+        ($id:ident, $symbol:literal) => {
+            (
+                kernels::$id,
+                env!(concat!("RUSTYUI_SM_", stringify!($id))),
+                include_str!(concat!(env!("OUT_DIR"), "/", stringify!($id), ".ptx")),
+                &include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($id), ".cubin"))[..],
+            )
+        };
+    }
+    for (module, target, ptx, cubin) in sdxl_modules!(entry) {
+        if target == sm && ptx == module.ptx() {
+            // SAFETY: this image was assembled from this module's exact PTX
+            // for the architecture of the newly created device.
+            unsafe { dev.register_cubin(&module, cubin) }
+        }
+    }
+}
 
 /// Populate the same per-device module tables the first SDXL prompt will
 /// use. Only the render thread calls CUDA, while reader threads fill RAM.
 pub(crate) fn prepare_sdxl(dev: &CudaDevice) -> Result<()> {
     use candle_core::cuda_backend::kernels;
     dev.get_or_load_custom_func("torch_timestep_embedding", "rustyui_ops", PTX)?;
-    for (function, module) in [
-        ("badd_f32", kernels::BINARY),
-        ("ucopy_f32", kernels::UNARY),
-        ("is_u32_f32", kernels::INDEXING),
-        ("cast_f16_f32", kernels::CAST),
-        ("sum_f32", kernels::REDUCE),
-        ("copy2d_f16", kernels::FILL),
-        ("affine_f32", kernels::AFFINE),
-    ] {
+    macro_rules! entry {
+        ($id:ident, $symbol:literal) => {
+            ($symbol, kernels::$id)
+        };
+    }
+    for (function, module) in sdxl_modules!(entry) {
         dev.get_or_load_func(function, &module)?;
     }
     Ok(())
@@ -66,13 +110,19 @@ macro_rules! launch3 {
     }};
 }
 
-pub struct GroupNormOp {
-    pub groups: usize,
-    pub eps: f32,
-    pub silu: bool,
-    /// the statistics and the affine pass in one kernel (the form kept for inputs whose planes do
-    /// not fit a grid, and to check the two-kernel form against)
-    pub one_pass: bool,
+#[derive(Clone, Copy)]
+enum GroupNormMode {
+    Planes,
+    Tokens(LaunchConfig),
+    /// Compute statistics and apply them in a single block per group.
+    OnePass,
+}
+
+struct GroupNormOp {
+    groups: usize,
+    eps: f32,
+    silu: bool,
+    mode: GroupNormMode,
 }
 
 /// the block of the eight-values-a-thread kernels, and their grid over n values
@@ -82,6 +132,26 @@ fn vec_grid(n: usize) -> u32 {
 }
 /// the most block rows a grid takes
 const MAX_GRID_Y: usize = 65535;
+
+/// Both halves of the SDXL transformer transpose use a tile spanning
+/// 32 channels and 128 positions. The final tile can end at any four
+/// positions. Every vector on the planes side must start aligned.
+fn token_tile(dt: DType, batch: usize, channels: usize, hw: usize, offset: usize) -> Option<LaunchConfig> {
+    (dt == DType::F16
+        && batch != 0
+        && channels != 0
+        && batch.saturating_mul(channels) <= MAX_GRID_Y
+        && channels.is_multiple_of(32)
+        && hw != 0
+        && hw <= i32::MAX as usize
+        && hw.is_multiple_of(4)
+        && offset.is_multiple_of(4))
+    .then(|| LaunchConfig {
+        grid_dim: (hw.div_ceil(128) as u32, (channels / 32) as u32, batch as u32),
+        block_dim: (32, 8, 1),
+        shared_mem_bytes: 0,
+    })
+}
 
 impl CustomOp3 for GroupNormOp {
     fn name(&self) -> &'static str {
@@ -117,18 +187,26 @@ impl CustomOp3 for GroupNormOp {
         let cfg = LaunchConfig { grid_dim: ((n * self.groups) as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
         let (ci, gi, eps, silu) = (c as i32, self.groups as i32, self.eps, self.silu as i32);
         let dt = x.dtype();
-        if !self.one_pass && n * c <= MAX_GRID_Y && hw <= i32::MAX as i64 && hw > 0 {
+        if !matches!(self.mode, GroupNormMode::OnePass) && n * c <= MAX_GRID_Y && hw <= i32::MAX as i64 && hw > 0 {
             // the statistics with that launch, then the affine pass with the whole card (ops.cu
             // group_norm_stats, group_norm_apply): the one-kernel form below runs it on a block
             // per group, 64 blocks for SDXL's batch of two
             let dev: &CudaDevice = x.device();
             let sfx = suffix(dt)?;
             let stats_f = dev.get_or_load_custom_func(&format!("group_norm_stats_{sfx}"), "rustyui_ops", PTX)?;
-            let apply_f = dev.get_or_load_custom_func(&format!("group_norm_apply_{sfx}"), "rustyui_ops", PTX)?;
             let stats = unsafe { dev.alloc::<f32>(n * self.groups * 2)? };
             let hwi = hw as i32;
-            let apply_cfg =
-                LaunchConfig { grid_dim: (vec_grid(hw as usize), (n * c) as u32, 1), block_dim: (VEC_BLOCK, 1, 1), shared_mem_bytes: 0 };
+            let (op, apply_cfg, shape) = if let GroupNormMode::Tokens(tile) = self.mode {
+                ("group_norm_tokens", tile, Shape::from((n, hw as usize, c)))
+            } else {
+                let planes = LaunchConfig {
+                    grid_dim: (vec_grid(hw as usize), (n * c) as u32, 1),
+                    block_dim: (VEC_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                ("group_norm_apply", planes, xl.shape().clone())
+            };
+            let apply_f = dev.get_or_load_custom_func(&format!("{op}_{sfx}"), "rustyui_ops", PTX)?;
             macro_rules! go {
                 ($t:ty) => {{
                     let xs = x.as_cuda_slice::<$t>()?.slice(contiguous(xl, "x")?..);
@@ -139,7 +217,10 @@ impl CustomOp3 for GroupNormOp {
                     k.arg(&xs).arg(&stats).arg(&ci).arg(&hw).arg(&gi).arg(&eps);
                     unsafe { k.launch(cfg) }.w()?;
                     let mut k = apply_f.builder();
-                    k.arg(&xs).arg(&out).arg(&gs).arg(&bs).arg(&stats).arg(&ci).arg(&hwi).arg(&gi).arg(&silu);
+                    k.arg(&xs).arg(&out).arg(&gs).arg(&bs).arg(&stats).arg(&ci).arg(&hwi).arg(&gi);
+                    if !matches!(self.mode, GroupNormMode::Tokens(_)) {
+                        k.arg(&silu);
+                    }
                     unsafe { k.launch(apply_cfg) }.w()?;
                     CudaStorage::wrap_cuda_slice(out, dev.clone())
                 }};
@@ -149,7 +230,7 @@ impl CustomOp3 for GroupNormOp {
                 DType::BF16 => go!(half::bf16),
                 _ => go!(f32),
             };
-            return Ok((out, xl.shape().clone()));
+            return Ok((out, shape));
         }
         let name = format!("group_norm_{}", suffix(dt)?);
         let out = match dt {
@@ -244,7 +325,14 @@ impl CustomOp1 for GegluOp {
             LaunchConfig::for_num_elems(n as u32)
         };
         let (rows_i, half_i) = (rows as i64, half as i32);
-        let name = format!("{}_{}", if wide { "geglu8" } else { "geglu" }, suffix(h.dtype())?);
+        let op = if wide && h.dtype() == DType::F16 && off.is_multiple_of(8) {
+            "geglu128"
+        } else if wide {
+            "geglu8"
+        } else {
+            "geglu"
+        };
+        let name = format!("{}_{}", op, suffix(h.dtype())?);
         let func = dev.get_or_load_custom_func(&name, "rustyui_ops", PTX)?;
         macro_rules! go {
             ($t:ty) => {{
@@ -269,12 +357,31 @@ impl CustomOp1 for GegluOp {
 }
 
 pub fn group_norm(x: &Tensor, gamma: &Tensor, beta: &Tensor, groups: usize, eps: f64, silu: bool) -> Result<Tensor> {
-    x.contiguous()?.apply_op3_no_bwd(gamma, beta, &GroupNormOp { groups, eps: eps as f32, silu, one_pass: false })
+    x.contiguous()?.apply_op3_no_bwd(gamma, beta, &GroupNormOp { groups, eps: eps as f32, silu, mode: GroupNormMode::Planes })
+}
+
+pub(crate) fn group_norm_tokens(x: &Tensor, gamma: &Tensor, beta: &Tensor, groups: usize, eps: f64) -> Result<Option<Tensor>> {
+    let (batch, c, h, w) = x.dims4()?;
+    let Some(tile) = token_tile(x.dtype(), batch, c, h * w, x.layout().start_offset()) else {
+        return Ok(None);
+    };
+    if groups == 0
+        || !c.is_multiple_of(groups)
+        || !x.device().is_cuda()
+        || !x.is_contiguous()
+        || [gamma, beta]
+            .iter()
+            .any(|v| !v.device().same_device(x.device()) || v.dtype() != x.dtype() || v.elem_count() != c || !v.is_contiguous())
+    {
+        return Ok(None);
+    }
+    let op = GroupNormOp { groups, eps: eps as f32, silu: false, mode: GroupNormMode::Tokens(tile) };
+    x.apply_op3_no_bwd(gamma, beta, &op).map(Some)
 }
 
 /// group_norm as one kernel
 pub fn group_norm_one_pass(x: &Tensor, gamma: &Tensor, beta: &Tensor, groups: usize, eps: f64, silu: bool) -> Result<Tensor> {
-    x.contiguous()?.apply_op3_no_bwd(gamma, beta, &GroupNormOp { groups, eps: eps as f32, silu, one_pass: true })
+    x.contiguous()?.apply_op3_no_bwd(gamma, beta, &GroupNormOp { groups, eps: eps as f32, silu, mode: GroupNormMode::OnePass })
 }
 
 pub fn layer_norm(x: &Tensor, gamma: &Tensor, beta: &Tensor, eps: f64) -> Result<Tensor> {
@@ -541,8 +648,10 @@ pub fn upsample2x(x: &Tensor) -> Result<Tensor> {
     let n = 4 * x.elem_count();
     let (xg, xl) = xc.storage_and_layout();
     let func = dev.get_or_load_custom_func(&format!("upsample2x_{}", suffix(x.dtype())?), "rustyui_ops", PTX)?;
+    // Match the eight bytes handled by one CUDA thread, even on the scalar path.
+    let values = 8 / x.dtype().size_in_bytes();
     let cfg = LaunchConfig {
-        grid_dim: ((h * w).div_ceil(4 * VEC_BLOCK as usize) as u32, (b * c) as u32, 1),
+        grid_dim: ((h * w).div_ceil(values * VEC_BLOCK as usize) as u32, (b * c) as u32, 1),
         block_dim: (VEC_BLOCK, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -579,12 +688,18 @@ pub fn tokens_to_planes(t: &Tensor, h: usize, w: usize, plus: Option<&Tensor>) -
     let n = t.elem_count();
     let (tg, tl) = tc.storage_and_layout();
     let (pg, pl) = pc.storage_and_layout();
-    let func = dev.get_or_load_custom_func(&format!("tokens_to_planes_{}", suffix(t.dtype())?), "rustyui_ops", PTX)?;
-    let cfg = LaunchConfig {
-        grid_dim: ((b * hw).div_ceil(VEC_BLOCK as usize) as u32, (c / 8) as u32, 1),
-        block_dim: (VEC_BLOCK, 1, 1),
-        shared_mem_bytes: 0,
+    let (op, cfg) = match token_tile(t.dtype(), b, c, hw, pl.start_offset()) {
+        Some(tile) => ("tokens_to_planes_tile", tile),
+        None => (
+            "tokens_to_planes",
+            LaunchConfig {
+                grid_dim: ((b * hw).div_ceil(VEC_BLOCK as usize) as u32, (c / 8) as u32, 1),
+                block_dim: (VEC_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            },
+        ),
     };
+    let func = dev.get_or_load_custom_func(&format!("{op}_{}", suffix(t.dtype())?), "rustyui_ops", PTX)?;
     let (bi, ci, hwi, has) = (b as i32, c as i32, hw as i32, plus.is_some() as i32);
     macro_rules! go {
         ($t:ty) => {{
@@ -4308,10 +4423,168 @@ pub fn torch_bgemm_bf16(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "precompile-sdxl")]
+    #[test]
+    fn sdxl_images_match_runtime_ptx() {
+        use candle_core::cuda_backend::kernels;
+        macro_rules! check {
+            ($id:ident, $symbol:literal) => {{
+                let image = include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($id), ".cubin"));
+                let ptx = include_str!(concat!(env!("OUT_DIR"), "/", stringify!($id), ".ptx"));
+                let sm = env!(concat!("RUSTYUI_SM_", stringify!($id)));
+                assert!(image.starts_with(b"\x7fELF"));
+                assert!(ptx == kernels::$id.ptx(), "PTX differs for {}", stringify!($id));
+                assert!(ptx.lines().any(|s| s.trim().starts_with(&format!(".target sm_{sm}"))));
+                assert!(ptx.contains($symbol));
+                kernels::$id.index()
+            }};
+        }
+        let modules = sdxl_modules!(check);
+        let unique: std::collections::HashSet<_> = modules.into_iter().collect();
+        assert_eq!(unique.len(), 7);
+    }
+
+    #[cfg(feature = "precompile-sdxl")]
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_precompiled_modules_resolve() -> Result<()> {
+        use candle_core::cuda_backend::cudarc::nvrtc::Ptx;
+        let device = candle_core::Device::new_cuda(0)?;
+        let candle_core::Device::Cuda(dev) = device else { unreachable!() };
+        let stream = dev.cuda_stream();
+        let context = stream.context();
+        let (major, minor) = context.compute_capability().w()?;
+        let sm = (major * 10 + minor).to_string();
+        macro_rules! load {
+            ($id:ident, $symbol:literal) => {{
+                if env!(concat!("RUSTYUI_SM_", stringify!($id))) == sm {
+                    let image = include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($id), ".cubin"));
+                    let module = context.load_module(Ptx::from_binary(image.to_vec())).w()?;
+                    let _ = module.load_function($symbol).w()?;
+                }
+            }};
+        }
+        let _ = sdxl_modules!(load);
+        register_sdxl(&dev);
+        prepare_sdxl(&dev)
+    }
+
     #[test]
     fn add_norm_falls_back_on_cpu() -> Result<()> {
         let x = Tensor::zeros((1, 640), DType::F16, &candle_core::Device::Cpu)?;
         assert!(add_norm_f16(&x, &x, &x, &x, 1e-5)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn token_tiles_require_aligned_half_planes() {
+        let choice = |b, c, hw, offset| token_tile(DType::F16, b, c, hw, offset);
+        let tile = choice(2, 1280, 38 * 26, 4).unwrap();
+        assert_eq!(tile.grid_dim, (8, 40, 2));
+        assert_eq!(tile.block_dim, (32, 8, 1));
+        for (b, c, hw, offset) in [(0, 640, 4, 0), (2, 648, 16, 0), (2, 640, 0, 0), (2, 640, 63, 0), (2, 640, 4, 2), (128, 640, 4, 0)] {
+            assert!(choice(b, c, hw, offset).is_none());
+        }
+        assert!(token_tile(DType::BF16, 2, 640, 64, 0).is_none());
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_worker_threads_rebuild_cudnn_state() -> Result<()> {
+        // The server creates a fresh thread after each release. Exercise
+        // both cuDNN caches and thread teardown, including reuse within
+        // a session and starting another session on the same device.
+        for _ in 0..2 {
+            std::thread::spawn(|| -> Result<()> {
+                let dev = &candle_core::Device::new_cuda(0)?;
+                assert!(cudnn_conv_plans().is_empty());
+                let x = Tensor::ones((1, 16, 8, 8), DType::F16, dev)?;
+                let w = Tensor::ones((16, 16, 1, 1), DType::F16, dev)?;
+                let q = Tensor::zeros((1, 128, 256), DType::BF16, dev)?;
+                let v = Tensor::ones(q.shape(), DType::BF16, dev)?;
+                let mask = Tensor::zeros((1, 1, 1, 128), DType::BF16, dev)?;
+                let tracked = Tensor::zeros((1, 1, 64, 128), DType::BF16, dev)?;
+                for _ in 0..2 {
+                    let y = cudnn_conv(&x, &w, &[0, 0], &[1, 1], &[1, 1])?;
+                    assert!(y.flatten_all()?.to_vec1::<half::f16>()?.iter().all(|v| v.to_f32() == 16.0));
+                    let attn = guide_attention(&q, &q, &v, 4, 64, &mask, &tracked)?;
+                    assert!(attn.flatten_all()?.to_vec1::<half::bf16>()?.iter().all(|v| v.to_f32() == 1.0));
+                }
+                assert!(!cudnn_conv_plans().is_empty());
+                dev.synchronize()
+            })
+            .join()
+            .expect("CUDA worker panicked")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_nearest_expansion_copies_every_bit() -> Result<()> {
+        let dev = &candle_core::Device::new_cuda(0)?;
+        // Check the raw values, including signed zero, subnormals and NaN payloads.
+        // The shifted inputs are contiguous views whose first element is unaligned.
+        macro_rules! check {
+            ($ty:ty, $bits:ty, $value:expr) => {{
+                for (h, w) in [(1, 1), (3, 5), (9, 6), (2, 4), (7, 132), (257, 256)] {
+                    let n = 2 * 3 * h * w;
+                    let values: Vec<$ty> = (0..n + 3).map(|i| <$ty>::from_bits(($value)(i))).collect();
+                    let src = Tensor::from_vec(values.clone(), n + 3, dev)?;
+                    for start in [0, 1, 2, 3] {
+                        let x = src.narrow(0, start, n)?.reshape((2, 3, h, w))?;
+                        let expanded = upsample2x(&x)?;
+                        assert_eq!(expanded.dims(), &[2, 3, 2 * h, 2 * w]);
+                        let output = expanded.flatten_all()?.to_vec1::<$ty>()?;
+                        for (i, pixel) in output.iter().enumerate() {
+                            let row = i / (2 * w);
+                            let col = i % (2 * w);
+                            let expected: $bits = values[start + row / 2 * w + col / 2].to_bits();
+                            assert_eq!(pixel.to_bits(), expected, "{h}x{w} shift {start} output {i}");
+                        }
+                    }
+                }
+            }};
+        }
+        check!(half::f16, u16, |i: usize| (i as u16).wrapping_mul(313));
+        check!(half::bf16, u16, |i: usize| (i as u16).wrapping_mul(313));
+        check!(f32, u32, |i: usize| match i {
+            0 => 0,
+            1 => 0x8000_0000,
+            2 => 1,
+            3 => 0x7fc0_1234,
+            4 => 0x7f80_0000,
+            5 => 0xff80_0000,
+            _ => (i as u32).wrapping_mul(0x9e37_79b9),
+        });
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_transformer_layouts_match_separate_operations() -> Result<()> {
+        let dev = &candle_core::Device::new_cuda(0)?;
+        let make = |n: usize, stride: usize| -> Result<Tensor> {
+            let v: Vec<_> = (0..n).map(|i| ((i * stride) % 499) as f32 / 57.0 - 4.0).collect();
+            Tensor::from_vec(v, n, dev)?.to_dtype(DType::F16)
+        };
+        let bits =
+            |t: Tensor| -> Result<Vec<u16>> { Ok(t.flatten_all()?.to_vec1::<half::f16>()?.into_iter().map(half::f16::to_bits).collect()) };
+        for (batch, c, h, w) in [(2, 64, 1, 4), (2, 128, 1, 132), (2, 640, 52, 76), (1, 1280, 26, 38), (1, 1280, 48, 48)] {
+            let n = batch * c * h * w;
+            let full = make(n + 4, 53)?;
+            let part = |start| full.narrow(0, start, n)?.reshape((batch, c, h, w));
+            let x = part(4)?;
+            let (weight, bias) = (make(c, 13)?, make(c, 17)?);
+            let norm = group_norm(&x, &weight, &bias, 32, 1e-6, false)?;
+            let expected = norm.reshape((batch, c, h * w))?.transpose(1, 2)?.contiguous()?;
+            let tokens = group_norm_tokens(&x, &weight, &bias, 32, 1e-6)?.unwrap();
+            assert_eq!(tokens.dims(), expected.dims());
+            assert!(bits(expected)? == bits(tokens.clone())?);
+            assert!(bits(tokens_to_planes(&tokens, h, w, None)?)? == bits(norm.clone())?);
+            assert!(bits(tokens_to_planes(&tokens, h, w, Some(&x))?)? == bits((&norm + &x)?)?);
+            assert!(group_norm_tokens(&part(1)?, &weight, &bias, 32, 1e-6)?.is_none());
+        }
         Ok(())
     }
 
@@ -4322,6 +4595,30 @@ mod tests {
         let bias = Tensor::new(&[3f32, 7.], dev)?;
         let out = residual_planes(&skip, Some(&bias), &skip, None)?;
         assert_eq!(out.flatten_all()?.to_vec1::<f32>()?, [5., 3.]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_geglu_matches_every_half_gate_and_unaligned_views() -> Result<()> {
+        let dev = &candle_core::Device::new_cuda(0)?;
+        let (rows, half) = (32, 2560);
+        for offset in [0, 1, 4, 8] {
+            let mut data = vec![half::f16::ZERO; rows * half * 2 + offset];
+            for (i, row) in data[offset..].chunks_exact_mut(half * 2).enumerate() {
+                for j in 0..half {
+                    let bits = (i * half + j) as u16;
+                    row[j] = half::f16::from_bits(bits.wrapping_mul(433).wrapping_add(11));
+                    row[half + j] = half::f16::from_bits(bits);
+                }
+            }
+            let h = Tensor::from_slice(&data, data.len(), dev)?.narrow(0, offset, rows * half * 2)?.reshape((1, rows, 2 * half))?;
+            let values = |x: Tensor| x.flatten_all()?.to_vec1::<half::f16>();
+            let reference = values(geglu_one_value(&h)?)?;
+            let actual = values(geglu(&h)?)?;
+            assert_eq!(actual.len(), reference.len());
+            assert!(reference.iter().zip(actual).all(|(a, b)| a.to_bits() == b.to_bits()), "offset {offset}");
+        }
         Ok(())
     }
 

@@ -355,6 +355,28 @@ Build variables:
 
 The `~/.local` defaults are the layout the [`dev/`](dev/README.md) container installs.
 
+### Precompile SDXL kernels
+
+With an empty CUDA driver cache, the first request spends time compiling kernels. The optional
+`precompile-sdxl` feature moves that work to the build machine for seven Candle modules and the
+RustyUI and comfy_kitchen kernels. It bundles native GPU code and keeps PTX for fallback.
+
+This build uses `ptxas` and links a build dependency against `libcudart`. Point `CUDA_ROOT` at
+the toolkit and include its library directory in the host linker's search path. The CUDA 12.9
+setup above uses these settings.
+
+```bash
+export CUDA_ROOT="$HOME/.local/cuda-12.9"
+export LIBRARY_PATH="$CUDA_ROOT/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$CUDA_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cargo build --release --locked -p rustyui-backend --features precompile-sdxl
+```
+
+The executable is larger and the build takes longer. A populated driver cache already avoids
+most of the first-request compilation cost. The feature leaves model loading, the sampling
+schedule and CUDA Graph settings unchanged. Use a numeric `CUDA_COMPUTE_CAP` target. The
+native path has been tested on Ada GPUs with compute capability 8.9.
+
 ## Running
 
 ```bash
@@ -457,6 +479,7 @@ still go through the existing resize path.
 | `--pin-unet` | Like parking, with asynchronous transfers for large weights. Allows up to 5 GiB of page-locked RAM when at least 21 GiB is available. Set `RUSTYUI_NO_PIN=1` to keep the copy pageable. |
 | `--independent` | Start each graph with a fresh sampling schedule. Reuse unchanged text conditioning as an ordered group. A second sampler in the same graph still sees the model on CUDA. Use this for separate prompts that should match separate launches on the same GPU. |
 | `--cuda-graph` | Capture the fixed-shape part of the SDXL denoiser and replay it on later steps. Keeps up to two shapes per resident UNet. Capture has an upfront cost. Plain batched guidance and positive-only sampling can use it. ControlNet, regional conditioning, split guidance, profiling and unsupported shapes use ordinary execution. |
+| `--checkpoint-prefetch N` | Ask Linux to read upcoming SDXL checkpoint blocks while the GPU loads weights. Use 1 to 8 background workers, or 0 (default) to disable. Uses the OS file cache. Try a low count on a local SSD and compare cold loads. A checkpoint already copied into the private RAM cache skips read-ahead. |
 | `--checkpoint-cache-mib N` | Reserve up to N MiB of system RAM for raw SDXL checkpoint files across model changes. The default is zero. Files enter in order of use if they fit the remaining budget and leave at least 16 GiB of available host RAM. Other files stream as usual. |
 | `--verify-resize` | Compare the CUDA result with the CPU output bit for bit for 4096→1536 bilinear and 6144→2048 Lanczos square reductions of a single f32 RGB image. This adds work. |
 | `--half-final` | **Approximate.** Use f16 for a terminal 4× learned upscale of one 1536×1536 image, with f32 blending. Requires one SaveImage and an unshared path, optionally through ImageScale. Can change pixels and increase peak VRAM. |
@@ -464,8 +487,9 @@ still go through the existing resize path.
 Choose one residency policy. To override the server flags for one `POST /prompt`, put
 `rustyui_sdxl` in `extra_data` alongside any `extra_pnginfo`. The object replaces the
 server defaults for that request. Omitted booleans are false and `unet` defaults to `auto`.
-Changing only `cuda_graph` keeps the model loaded. Switching replay off releases the
-captured graphs. Any other policy change starts a clean session so cached tensors
+Changing only `cuda_graph` or `checkpoint_prefetch` keeps the model loaded.
+Turning replay off releases the captured graphs. A new reader count takes effect at the
+next checkpoint change. Any other policy change starts a clean session so cached tensors
 cannot cross precision modes.
 
 ```json
@@ -481,7 +505,10 @@ cannot cross precision modes.
 
 `unet` accepts `auto`, `keep`, `park` or `pin`. The boolean fields are `phased`, `independent`,
 `cuda_graph`, `verify_resize` and `half_final`. The integer `checkpoint_cache_mib` defaults to
-zero in a request override and cannot exceed the server's configured limit.
+zero in a request override and cannot exceed the server's configured limit. The integer
+`checkpoint_prefetch` also defaults to zero and cannot exceed the server's `--checkpoint-prefetch`
+setting. Read-ahead can increase disk contention and slow a busy system. It ends at a checkpoint switch or when the
+request returns. A file that is already in the OS cache usually sees little benefit.
 For per-request kernel timings start the server with
 `RUSTYUI_PROFILE=1`. Synchronization adds overhead, so measure throughput separately.
 
@@ -494,8 +521,15 @@ For independent renders, changing only the model strength on a `LoraLoader` can
 reuse both encoded prompts. This applies when all prompts use one direct LoRA
 chain with literal inputs. The checkpoint, adapters, CLIP strengths, texts and
 encoding order must still match. A different model strength still loads the
-corresponding UNet weights. Normal queued execution follows ComfyUI's loader
-and text encoder lifetimes.
+corresponding UNet weights.
+
+Queued prompts normally share the sampling schedule state of their checkpoint
+loader. The first sampler starts with the noise schedule computed on the CPU.
+Later samplers on the same loaded model compute it on CUDA, even when you edit
+a LoRA strength. If a new graph replaces that checkpoint and you later return
+to it, the new loader starts on the CPU again. Keeping a file in the RAM cache
+does not keep the old sampler state. This distinction matters for exact pixels
+because CPU and CUDA schedule calculations can round differently.
 
 The optional checkpoint cache holds the original bytes so that
 returning to a file can skip disk reads and apply the current LoRAs. For example, a

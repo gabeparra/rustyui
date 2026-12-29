@@ -24,17 +24,27 @@ pub struct Options {
     pub half_final: bool,
     pub cuda_graph: bool,
     pub checkpoint_cache_mib: u32,
+    pub checkpoint_prefetch: u8,
 }
 
 impl Options {
-    /// Replay changes how the same operations are submitted. Every other
-    /// policy change still starts with fresh model and node caches.
+    /// Replay and file read-ahead preserve tensor values. Changing either
+    /// must not disturb warm model caches or the sampler's schedule.
     pub(crate) fn same_session(self, next: Self) -> bool {
-        Self { cuda_graph: next.cuda_graph, ..self } == next
+        Self { cuda_graph: next.cuda_graph, checkpoint_prefetch: next.checkpoint_prefetch, ..self } == next
     }
 
     pub fn from_args(args: &[String]) -> Result<Self> {
         let has = |flag| args.iter().any(|a| a == flag);
+        let mut checkpoint_prefetch = 0;
+        if let Some(i) = args.iter().position(|a| a == "--checkpoint-prefetch") {
+            checkpoint_prefetch = args
+                .get(i + 1)
+                .context("--checkpoint-prefetch requires a reader count")?
+                .parse::<u8>()
+                .context("--checkpoint-prefetch requires an integer from 0 through 8")?;
+            ensure!(checkpoint_prefetch <= 8, "--checkpoint-prefetch allows at most 8 readers");
+        }
         let mut checkpoint_cache_mib = 0;
         if let Some(i) = args.iter().position(|a| a == "--checkpoint-cache-mib") {
             checkpoint_cache_mib = args
@@ -63,6 +73,7 @@ impl Options {
             half_final: has("--half-final"),
             cuda_graph: has("--cuda-graph"),
             checkpoint_cache_mib,
+            checkpoint_prefetch,
         })
     }
 
@@ -75,6 +86,10 @@ impl Options {
                 ensure!(
                     requested.checkpoint_cache_mib <= self.checkpoint_cache_mib,
                     "checkpoint_cache_mib exceeds the server's --checkpoint-cache-mib"
+                );
+                ensure!(
+                    requested.checkpoint_prefetch <= self.checkpoint_prefetch,
+                    "checkpoint_prefetch exceeds the server's --checkpoint-prefetch"
                 );
                 Ok(requested)
             }
@@ -264,9 +279,9 @@ mod tests {
     }
 
     #[test]
-    fn only_graph_replay_can_change_in_a_warm_session() {
+    fn only_replay_and_read_ahead_can_change_in_a_warm_session() {
         let settings = Options { checkpoint_cache_mib: 7000, independent: true, ..Options::default() };
-        let graph = Options { cuda_graph: true, ..settings };
+        let graph = Options { cuda_graph: true, checkpoint_prefetch: 4, ..settings };
         assert!(settings.same_session(graph));
         assert!(graph.same_session(settings));
         for other in [
@@ -289,6 +304,27 @@ mod tests {
         let options = Options::default();
         assert!(options.request(&json!({"rustyui_sdxl":{"cuda_graph":true}})).unwrap().cuda_graph);
         assert!(options.request(&json!({"rustyui_sdxl":{"cuda_graph":"yes"}})).is_err());
+    }
+
+    #[test]
+    fn prefetch_is_opt_in_and_the_server_bounds_request_parallelism() {
+        let parse = |n: &str| Options::from_args(&["--checkpoint-prefetch".into(), n.into()]);
+        assert_eq!(parse("0").unwrap(), Options::default());
+        assert_eq!(parse("8").unwrap().checkpoint_prefetch, 8);
+        for bad in ["-1", "9", "256", "2.5", "abc"] {
+            assert!(parse(bad).is_err());
+        }
+        assert!(Options::from_args(&["--checkpoint-prefetch".into()]).is_err());
+        let req = |n| json!({"rustyui_sdxl":{"checkpoint_prefetch":n}});
+        let server = parse("4").unwrap();
+        assert_eq!(server.request(&json!({})).unwrap(), server);
+        assert_eq!(server.request(&json!({"rustyui_sdxl":{}})).unwrap().checkpoint_prefetch, 0);
+        assert_eq!(server.request(&req(2)).unwrap().checkpoint_prefetch, 2);
+        assert!(server.request(&req(5)).is_err());
+        assert!(Options::default().request(&req(1)).is_err());
+        assert!(server.request(&json!({"rustyui_sdxl":{"checkpoint_prefetch":true}})).is_err());
+        assert!(server.same_session(parse("2").unwrap()));
+        assert!(server.same_session(Options::default()));
     }
 
     #[test]

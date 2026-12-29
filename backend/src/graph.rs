@@ -54,6 +54,9 @@ struct Stack {
     /// The first encode uses freshly patched weights. Only clones of this
     /// loader output share the subsequent half-rounded weights.
     clip_settled: Rc<Cell<bool>>,
+    /// ComfyUI moves the sigma table to CUDA on the first dynamic load.
+    /// LoRA clones share it until the checkpoint loader output leaves the graph cache.
+    sigmas_on_card: Rc<Cell<bool>>,
     /// a CLIP's apply_hooks_to_conds (SetClipHooks): every prompt it encodes carries these hooks
     cond_hooks: Option<Rc<HookGroup>>,
     /// a CLIP SetClipHooks gave hooks to, which encodes with the shared text encoders (Engine::encode)
@@ -70,6 +73,7 @@ impl Stack {
             ckpt,
             loras: vec![],
             clip_settled: Default::default(),
+            sigmas_on_card: Default::default(),
             cond_hooks: None,
             text_hooked: false,
             differential: None,
@@ -225,10 +229,8 @@ pub struct Engine {
     /// so prompts that only add guides or a frame rate share it), the context
     ltx_context: Vec<(PathBuf, candle_core::TensorId, Tensor)>,
     files: HashMap<PathBuf, Rc<File>>,
+    prefetch: model::Prefetch,
     clip: Option<(Rc<Cell<bool>>, SdxlClip)>,
-    /// the checkpoints whose model a sampler has loaded since the engine started: ComfyUI keeps
-    /// such a model's sigma table on the card, and a scheduler there computes on it
-    sigmas_on_card: std::collections::HashSet<PathBuf>,
     /// per checkpoint, the CLIP (its LoRAs) whose unhooked encode last ran its text encoders,
     /// which a hooked CLIP encodes with (Engine::encode)
     clip_prepared: HashMap<PathBuf, Stack>,
@@ -332,8 +334,8 @@ fn dump_val(key: &str, v: &Val, d: &mut HashMap<String, Tensor>) -> Result<()> {
 }
 
 impl Engine {
-    /// Apply a lossless replay toggle between prompts. Reject changes that
-    /// require a new session before touching this engine's caches.
+    /// Adjust replay or read-ahead between prompts. Reject changes that
+    /// require a fresh session before touching this engine's caches.
     pub(crate) fn reconfigure(&mut self, next: sdxl::Options) -> bool {
         if !self.sdxl.same_session(next) {
             return false;
@@ -349,6 +351,10 @@ impl Engine {
 
     pub fn new(out_dir: &Path, sdxl: sdxl::Options) -> Result<Self> {
         let dev = Device::new_cuda(0)?;
+        #[cfg(feature = "precompile-sdxl")]
+        if let Device::Cuda(device) = &dev {
+            crate::kernels::register_sdxl(device);
+        }
         let models = crate::paths::models_dir();
         let sms = {
             use candle_core::cuda_backend::cudarc::driver::{sys::CUdevice_attribute, CudaContext};
@@ -377,9 +383,9 @@ impl Engine {
 
             ltx_context: vec![],
             files: HashMap::new(),
+            prefetch: model::Prefetch::default(),
             clip: None,
             clip_prepared: HashMap::new(),
-            sigmas_on_card: std::collections::HashSet::new(),
 
             unet: None,
             parked_unet: None,
@@ -504,17 +510,25 @@ impl Engine {
     }
 
     fn file(&mut self, path: &Path) -> Result<Rc<File>> {
-        if let Some(f) = self.files.get(path) {
-            return Ok(f.clone());
-        }
-        let f = if self.sdxl.checkpoint_cache_mib > 0 && path.starts_with(self.models.join("checkpoints")) {
-            let limit = (self.sdxl.checkpoint_cache_mib as usize).saturating_mul(1 << 20);
-            File::open_checkpoint(path, &self.dev, limit.saturating_sub(self.checkpoint_bytes()))?
+        let readers = self.sdxl.checkpoint_prefetch;
+        let checkpoint = path.strip_prefix(&self.models).is_ok_and(|p| p.starts_with("checkpoints"));
+        let file = if let Some(f) = self.files.get(path) {
+            f.clone()
         } else {
-            File::open(path)?
+            let f = if checkpoint && self.sdxl.checkpoint_cache_mib > 0 {
+                self.prefetch.finish(true);
+                let limit = (self.sdxl.checkpoint_cache_mib as usize).saturating_mul(1 << 20);
+                File::open_checkpoint(path, &self.dev, limit.saturating_sub(self.checkpoint_bytes()))?
+            } else {
+                File::open(path)?
+            };
+            self.files.insert(path.to_path_buf(), f.clone());
+            f
         };
-        self.files.insert(path.to_path_buf(), f.clone());
-        Ok(f)
+        if checkpoint && self.dev.is_cuda() {
+            self.prefetch.activate(&file, readers);
+        }
+        Ok(file)
     }
 
     fn model_path(&self, folder: &str, name: &str) -> Result<PathBuf> {
@@ -1285,9 +1299,9 @@ impl Engine {
         let (sampler, scheduler) = (s.sampler.to_string(), s.scheduler.to_string());
         anyhow::ensure!(!pos.is_empty() && !neg.is_empty(), "KSampler: a side has no conditioning");
         let disc = Discrete::sdxl();
-        // the schedule where ComfyUI has the model's sigma table when it makes the sampler: on the
-        // card once a sampler has loaded this checkpoint's model (Discrete::schedule)
-        let card = self.sigmas_on_card.contains(&m.ckpt).then_some(&self.dev);
+        // Returning to the same file through a new loader starts on the CPU,
+        // even if its raw checkpoint bytes are still in the host cache.
+        let card = m.sigmas_on_card.get().then_some(&self.dev);
         // KSampler.set_steps: full above 0.9999; at 0 or below no schedule, and CFGGuider.sample
         // hands the latent back
         let mut sigmas = if denoise > 0.9999 {
@@ -1498,11 +1512,9 @@ impl Engine {
             }
         }
         self.vram();
-        // DynamicVRAM moved the model's buffers to the card as it loaded it, and keeps them there
-        // until it unloads the model (rustyui's /free, which ends the engine); a hooked sampler ran
-        // the classic copy instead and left this one where it was
+        // A hooked sampler runs a separate classic copy, leaving this table in place.
         if !classic {
-            self.sigmas_on_card.insert(m.ckpt.clone());
+            m.sigmas_on_card.set(true);
         }
         let secs = t.elapsed().as_secs_f64();
         self.timings.push((format!("sample {steps} steps ({:.2} s/step)", secs / steps as f64), secs));
@@ -2533,6 +2545,17 @@ impl Engine {
         &mut self,
         graph: Value,
         only: Option<&[String]>,
+        each: impl FnMut(&str, &[PathBuf]),
+    ) -> Result<Vec<(String, Vec<PathBuf>)>> {
+        let result = self.run_outputs_inner(graph, only, each);
+        self.prefetch.finish(result.is_ok());
+        result
+    }
+
+    fn run_outputs_inner(
+        &mut self,
+        graph: Value,
+        only: Option<&[String]>,
         mut each: impl FnMut(&str, &[PathBuf]),
     ) -> Result<Vec<(String, Vec<PathBuf>)>> {
         self.graph = match graph {
@@ -2619,7 +2642,6 @@ impl Engine {
     /// Reproduce the first sampler's CPU schedule, leaving later passes on CUDA. Never reuse a
     /// latent that would skip this transition. Reuse text only as a complete, ordered group.
     fn prepare_independent(&mut self, outputs: &[String]) -> Result<TextGroup> {
-        self.sigmas_on_card.clear();
         let previous = self.previous_text.take();
         let cache = std::mem::take(&mut self.cache);
         let ids: Vec<_> = self.comfy_order(outputs)?.into_iter().filter(|id| sdxl::is_text(&self.graph[id]["class_type"])).collect();
@@ -2715,6 +2737,25 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_schedule_follows_the_cached_model_across_lora_edits() {
+        let checkpoint = Stack::new("a".into());
+        let mut first = checkpoint.clone();
+        first.loras.push(("detail".into(), 0.5));
+        let mut edited = first.clone();
+        edited.loras[0].1 = 0.75;
+        assert!(!first.sigmas_on_card.get());
+        first.sigmas_on_card.set(true);
+        assert!(checkpoint.sigmas_on_card.get());
+        assert!(edited.sigmas_on_card.get());
+
+        // A new loader can refer to exactly the same checkpoint, including
+        // after an intervening graph evicted the previous loader output.
+        let reopened = Stack::new(checkpoint.ckpt.clone());
+        assert!(!reopened.sigmas_on_card.get());
+        assert!(first.sigmas_on_card.get());
+    }
 
     #[test]
     fn clip_rounding_belongs_to_the_cached_loader_output() {

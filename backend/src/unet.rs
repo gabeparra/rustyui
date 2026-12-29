@@ -269,7 +269,12 @@ pub(crate) struct Transformer {
 impl Transformer {
     fn forward(&self, x: &Tensor, ctx: &Tensor, couple: Option<(&CoupleCall, (usize, usize))>) -> Result<Tensor> {
         let (_, _, h, w) = x.dims4()?;
-        let mut t = crate::kernels::planes_to_tokens(&self.norm.forward(x)?)?;
+        let mut t = match crate::profile::time("group_norm to tokens", x.device(), || {
+            crate::kernels::group_norm_tokens(x, &self.norm.w, &self.norm.b, self.norm.groups, self.norm.eps)
+        })? {
+            Some(t) => t,
+            None => crate::kernels::planes_to_tokens(&self.norm.forward(x)?)?,
+        };
         t = self.proj_in.forward(&t)?;
         let mut delta = None;
         for blk in &self.blocks {

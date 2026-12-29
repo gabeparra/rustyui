@@ -52,6 +52,8 @@ impl Drop for CudaGraphHtodCacheGuard {
 }
 
 pub struct ModuleStore {
+    #[cfg(feature = "precompiled-kernels")]
+    cubins: [Option<&'static [u8]>; kernels::ALL_IDS.len()],
     mdls: [Option<Arc<cudarc::driver::CudaModule>>; kernels::ALL_IDS.len()],
 }
 
@@ -337,7 +339,7 @@ impl CudaDevice {
         &self,
         fn_name: &str,
         module_name: &str,
-        ptx: &str,
+        ptx: impl Into<cudarc::nvrtc::Ptx>,
     ) -> Result<CudaFunc> {
         let ms = self.custom_modules.read().unwrap();
         if let Some(mdl) = ms.get(module_name).as_ref() {
@@ -358,6 +360,17 @@ impl CudaDevice {
         })
     }
 
+    /// Register a native image without loading it or changing an existing module.
+    /// The same module cache and stream are used as for PTX.
+    ///
+    /// # Safety
+    /// The image must implement all kernels in `module` with their original ABI
+    /// and must have been assembled for this device.
+    #[cfg(feature = "precompiled-kernels")]
+    pub unsafe fn register_cubin(&self, module: &kernels::Module, cubin: &'static [u8]) {
+        self.modules.write().unwrap().cubins[module.index()] = Some(cubin);
+    }
+
     pub fn get_or_load_func(&self, fn_name: &str, mdl: &kernels::Module) -> Result<CudaFunc> {
         let ms = self.modules.read().unwrap();
         if let Some(mdl) = ms.mdls[mdl.index()].as_ref() {
@@ -369,7 +382,18 @@ impl CudaDevice {
         }
         drop(ms);
         let mut ms = self.modules.write().unwrap();
-        let cuda_module = self.context.load_module(mdl.ptx().into()).w()?;
+        let load_ptx = || self.context.load_module(mdl.ptx().into());
+        #[cfg(not(feature = "precompiled-kernels"))]
+        let cuda_module = load_ptx().w()?;
+        #[cfg(feature = "precompiled-kernels")]
+        let cuda_module = match ms.cubins[mdl.index()] {
+            Some(bytes) => self
+                .context
+                .load_module(cudarc::nvrtc::Ptx::from_binary(bytes.to_vec()))
+                .or_else(|_| load_ptx())
+                .w()?,
+            None => load_ptx().w()?,
+        };
         ms.mdls[mdl.index()] = Some(cuda_module.clone());
         let func = cuda_module.load_function(fn_name).w()?;
         Ok(CudaFunc {
@@ -397,6 +421,8 @@ impl CudaDevice {
         let blas = cudarc::cublas::CudaBlas::new(stream.clone()).w()?;
         let curand = cudarc::curand::CudaRng::new(299792458, stream.clone()).w()?;
         let module_store = ModuleStore {
+            #[cfg(feature = "precompiled-kernels")]
+            cubins: [None; kernels::ALL_IDS.len()],
             mdls: [const { None }; kernels::ALL_IDS.len()],
         };
         Ok(Self {

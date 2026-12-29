@@ -26,8 +26,23 @@ struct Built {
 };
 
 // one handle and one graph cache per thread, as torch keeps them
+struct State {
+    cudnnHandle_t handle = nullptr;
+    std::unordered_map<std::string, Built> graphs;
+
+    ~State() {
+        graphs.clear();
+        if (handle) cudnnDestroy(handle);
+    }
+};
+
+State &state() {
+    thread_local State s;
+    return s;
+}
+
 cudnnHandle_t handle(char *err, int err_len, bool &ok) {
-    thread_local cudnnHandle_t h = nullptr;
+    auto &h = state().handle;
     ok = true;
     if (!h) {
         cudnnStatus_t s = cudnnCreate(&h);
@@ -41,8 +56,7 @@ cudnnHandle_t handle(char *err, int err_len, bool &ok) {
 }
 
 std::unordered_map<std::string, Built> &cache() {
-    thread_local auto *c = new std::unordered_map<std::string, Built>();
-    return *c;
+    return state().graphs;
 }
 
 std::vector<int64_t> vec4(const int64_t *p) { return {p[0], p[1], p[2], p[3]}; }

@@ -12,8 +12,8 @@ resolver = "2"
 opt-level = 3
 debug = false
 
-# candle-core with three changes: half-precision cuDNN convolutions accumulate in f32 (PyTorch does),
-# cuda_backend::clear_param_cache, so the backend can let the card go when idle, and a .pt file's
-# complex64 tensors read as f32 with a trailing (real, imaginary) dim (SAM3's RoPE tables)
+# Local Candle changes include f32 accumulation for half-precision cuDNN convolutions,
+# GPU cache cleanup, optional native CUDA modules, and loading complex64 tensors as
+# f32 pairs for SAM3's RoPE tables.
 [patch.crates-io]
 candle-core = { path = "third_party/candle-core" }

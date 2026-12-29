@@ -159,8 +159,15 @@ impl FlashAttn {
             seqlen_k.div_ceil(block_n),
             128,
         );
-        let mut lse_accum = unsafe { dev.alloc::<f32>(if num_splits > 1 { num_splits * b_sz * num_heads * seqlen_q } else { 1 })? };
-        let mut out_accum = unsafe { dev.alloc::<f32>(if num_splits > 1 { num_splits * b_sz * num_heads * seqlen_q * head_size_rounded } else { 1 })? };
+        // Ordinary attention never uses split accumulators. Even a
+        // one-element placeholder adds allocation and free nodes to a
+        // captured denoiser for every attention call.
+        let mut accum = if num_splits > 1 {
+            let n = num_splits * b_sz * num_heads * seqlen_q;
+            Some(unsafe { (dev.alloc::<f32>(n)?, dev.alloc::<f32>(n * head_size_rounded)?) })
+        } else {
+            None
+        };
 
         let is_bf16 = if is_bf16 { 1 } else { 0 };
 
@@ -184,8 +191,11 @@ impl FlashAttn {
             let (v_ptr, _guard) = v.device_ptr(&stream);
             let (dst_ptr, _guard) = dst.device_ptr_mut(&stream);
             let (softmax_lse_ptr, _guard) = softmax_lse.device_ptr_mut(&stream);
-            let (lse_accum_ptr, _guard) = lse_accum.device_ptr_mut(&stream);
-            let (out_accum_ptr, _guard) = out_accum.device_ptr_mut(&stream);
+            let accum_ptrs = accum.as_mut().map(|(lse, out)| (lse.device_ptr_mut(&stream), out.device_ptr_mut(&stream)));
+            let (lse_accum_ptr, out_accum_ptr) = match &accum_ptrs {
+                Some(((lse, _), (out, _))) => (*lse as *const core::ffi::c_void, *out as *const core::ffi::c_void),
+                None => (std::ptr::null(), std::ptr::null()),
+            };
             ffi::run_mha(
                 q_ptr as *const core::ffi::c_void,
                 k_ptr as *const core::ffi::c_void,
@@ -232,8 +242,8 @@ impl FlashAttn {
                 /* mm_prefix_range_batch_stride */ 0,
                 /* max_mm_prefix_ranges */ 0,
                 /* num_splits */ num_splits as core::ffi::c_int,
-                /* softmax_lseaccum_ptr */ if num_splits > 1 { lse_accum_ptr as *const core::ffi::c_void } else { std::ptr::null() },
-                /* oaccum_ptr */ if num_splits > 1 { out_accum_ptr as *const core::ffi::c_void } else { std::ptr::null() },
+                /* softmax_lseaccum_ptr */ lse_accum_ptr,
+                /* oaccum_ptr */ out_accum_ptr,
                 /* stream_ptr */ stream.cu_stream() as *mut core::ffi::c_void,
             )
         }

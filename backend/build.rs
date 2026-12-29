@@ -78,32 +78,29 @@ fn main() {
     // where kernels.rs loads NVRTC from (cuDNN dlopens it by name, and nothing else puts it on the
     // loader's path)
     println!("cargo:rustc-env=RUSTYUI_CUDA_LIB={cuda_lib}");
-    println!("cargo:rerun-if-changed=kernels/ops.cu");
+    #[cfg(feature = "precompile-sdxl")]
+    assemble_sdxl(&cuda);
     println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
     let cap = std::env::var("CUDA_COMPUTE_CAP").unwrap_or_else(|_| "89".into());
     let out = std::env::var("OUT_DIR").unwrap();
-    let status = std::process::Command::new(format!("{cuda}/bin/nvcc"))
-        .args(["--ptx", "-O3", "-std=c++17", &format!("-arch=sm_{cap}"), "-o", &format!("{out}/ops.ptx"), "kernels/ops.cu"])
-        .status()
-        .expect("running nvcc");
-    assert!(status.success(), "nvcc failed on kernels/ops.cu");
-    // comfy_kitchen's kernels, with the flags comfy_kitchen builds them with (fast math: its
-    // rsqrtf and divisions round as ComfyUI's do only then)
-    println!("cargo:rerun-if-changed=kernels/ck.cu");
-    let status = std::process::Command::new(format!("{cuda}/bin/nvcc"))
-        .args([
-            "--ptx",
-            "-O3",
-            "--use_fast_math",
-            "-std=c++17",
-            &format!("-arch=sm_{cap}"),
-            "-o",
-            &format!("{out}/ck.ptx"),
-            "kernels/ck.cu",
-        ])
-        .status()
-        .expect("running nvcc");
-    assert!(status.success(), "nvcc failed on kernels/ck.cu");
+    // Include PTX for drivers targeting a newer architecture. Keep the
+    // original math settings for ops.cu and comfy_kitchen's ck.cu.
+    let (format, arch, suffix) = if cfg!(feature = "precompile-sdxl") {
+        ("--fatbin", format!("-gencode=arch=compute_{cap},code=[sm_{cap},compute_{cap}]"), "fatbin")
+    } else {
+        ("--ptx", format!("-arch=sm_{cap}"), "ptx")
+    };
+    for name in ["ops", "ck"] {
+        println!("cargo:rerun-if-changed=kernels/{name}.cu");
+        let mut command = std::process::Command::new(format!("{cuda}/bin/nvcc"));
+        command.args([format, "-O3", "-std=c++17"]);
+        if name == "ck" {
+            command.arg("--use_fast_math");
+        }
+        let status =
+            command.args([&arch, "-o", &format!("{out}/{name}.{suffix}"), &format!("kernels/{name}.cu")]).status().expect("running nvcc");
+        assert!(status.success(), "nvcc failed on kernels/{name}.cu");
+    }
     // torch's memory-efficient attention forward (kernels/mem_eff.cu on third_party/torch-mem-eff and
     // third_party/cutlass at torch's CUTLASS commit), built as torch builds it: no fast math, its
     // CUTLASS defines, conda's g++ for the host side
@@ -261,5 +258,41 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, String)>) {
             let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
             files.push((rel, p.canonicalize().unwrap().to_string_lossy().to_string()));
         }
+    }
+}
+
+#[cfg(feature = "precompile-sdxl")]
+include!("sdxl_modules.rs");
+
+#[cfg(feature = "precompile-sdxl")]
+fn assemble_sdxl(cuda: &str) {
+    use std::{fs, path::PathBuf, process::Command};
+
+    println!("cargo:rerun-if-changed=sdxl_modules.rs");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let tool = Path::new(cuda).join("bin/ptxas");
+    macro_rules! entry {
+        ($id:ident, $symbol:literal) => {
+            (stringify!($id), candle_kernels::$id.ptx())
+        };
+    }
+    // Use the exact PTX emitted by candle-kernels, including its math
+    // settings and target. Do not assemble for a different GPU by accident.
+    for (name, ptx) in sdxl_modules!(entry) {
+        let target = ptx.lines().find_map(|s| s.trim().strip_prefix(".target sm_")).expect("PTX target");
+        let sm = target.split(',').next().unwrap().trim();
+        assert!(sm.bytes().all(|b| b.is_ascii_digit()), "precompile-sdxl needs a numeric SM target, got sm_{sm}");
+        let input = out.join(format!("{name}.ptx"));
+        fs::write(&input, ptx).expect("write Candle PTX");
+        let status = Command::new(&tool)
+            .arg(format!("-arch=sm_{sm}"))
+            .arg("-O3")
+            .arg(input)
+            .arg("-o")
+            .arg(out.join(format!("{name}.cubin")))
+            .status()
+            .unwrap_or_else(|e| panic!("{}: {e}", tool.display()));
+        assert!(status.success(), "ptxas failed for {name} on sm_{sm}");
+        println!("cargo:rustc-env=RUSTYUI_SM_{name}={sm}");
     }
 }

@@ -76,11 +76,18 @@ void filter_configs(cudnn_frontend::EngineConfigList &from, cudnn_frontend::Engi
 struct State {
     cudnnHandle_t handle = nullptr;
     std::unordered_map<std::string, cudnn_frontend::ExecutionPlan> plans;
+
+    ~State() {
+        // A new render thread is started after every offload or /free.
+        // Release the descriptors before the handle they were built with.
+        plans.clear();
+        if (handle) cudnnDestroy(handle);
+    }
 };
 
 State &state() {
-    thread_local State *s = new State();
-    return *s;
+    thread_local State s;
+    return s;
 }
 
 // run_conv_plan: the data pointers by uid, the plan's workspace taken from the stream's pool for

@@ -5,6 +5,10 @@ edition = "2021"
 repository = "https://github.com/gabeparra/rustyui"
 description = "rustyui's backend: runs ComfyUI API graphs in Rust on candle (SDXL; LTX-2.3 in progress), serves ComfyUI's HTTP API and the node editor"
 
+[features]
+# Build native images for Candle modules used during SDXL startup.
+precompile-sdxl = ["dep:candle-kernels", "candle-core/precompiled-kernels"]
+
 [dependencies]
 candle-core = { version = "0.11", features = ["cuda", "cudnn"] }
 candle-nn = { version = "0.11", features = ["cuda", "cudnn"] }
@@ -15,6 +19,7 @@ candle-flash-attn = { path = "../third_party/candle-flash-attn" }
 half = "2"
 anyhow = "1"
 memmap2 = "0.9"
+rustix = { version = "1", features = ["fs"] }
 safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -32,5 +37,6 @@ ureq = { version = "2", default-features = false, features = ["json"] }
 libc = "0.2"
 
 [build-dependencies]
+candle-kernels = { version = "0.11", optional = true }
 # kernels/sdpa.cpp: cuDNN's attention through cudnn-frontend (third_party/cudnn-frontend)
 cc = "1"

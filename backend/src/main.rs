@@ -69,6 +69,7 @@ mod rife;
 mod rng;
 mod sam3;
 mod sampling;
+mod sdxl;
 mod server;
 mod tokenizer;
 mod torchcpu;
@@ -86,9 +87,9 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
-fn render(graph: serde_json::Value, out: PathBuf) -> Result<()> {
+fn render(graph: serde_json::Value, out: PathBuf, options: sdxl::Options) -> Result<()> {
     let t = Instant::now();
-    let mut eng = graph::Engine::new(&out)?;
+    let mut eng = graph::Engine::new(&out, options)?;
     let result = eng.run(graph)?;
     for (what, secs) in &eng.timings {
         eprintln!("[engine] {what}: {secs:.2}s");
@@ -142,17 +143,18 @@ fn main() -> Result<()> {
         std::env::set_var("RUSTYUI_OUTPUT", dir);
     }
     let out = paths::output_dir();
+    let sdxl = sdxl::Options::from_args(&args)?;
     match args.get(1).map(String::as_str) {
         Some("run") => {
             let path = args.get(2).context("run GRAPH.json --out DIR")?;
             let graph: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-            render(graph, out)
+            render(graph, out, sdxl)
         }
         Some("from-png") => {
             let path = PathBuf::from(args.get(2).context("from-png IMG.png --out DIR")?);
             let png = image::read_png(&path)?;
             let text = png.texts.iter().find(|(k, _)| k == "prompt").map(|(_, v)| v.clone()).context("no ComfyUI graph (\"prompt\" text) in that PNG")?;
-            render(serde_json::from_str(&text)?, out)
+            render(serde_json::from_str(&text)?, out, sdxl)
         }
         Some("serve") => {
             // As a container's first process the server would ignore SIGTERM and SIGINT (the kernel
@@ -166,6 +168,7 @@ fn main() -> Result<()> {
                 libc::signal(libc::SIGINT, end as libc::sighandler_t);
             }
             server::serve(server::Options {
+            sdxl,
             listen: arg(&args, "--listen").unwrap_or("127.0.0.1:8190").to_string(),
             out: out.clone(),
             idle: arg(&args, "--idle").unwrap_or("90").parse()?,
@@ -798,6 +801,6 @@ fn main() -> Result<()> {
             println!("first {:?}\nsum {sum:.9}", &v[..8.min(v.len())]);
             Ok(())
         }
-        _ => bail!("usage: rustyui-backend serve [--listen ADDR] [--idle S] [--exit-idle S] [--models DIR] [--out DIR] [--frontend DIR] [--prefix NAME] [--mirror HOST:DIR] [--writer GGUF] [--no-video] | write IDEA --model GGUF | run GRAPH.json --out DIR | from-png IMG.png --out DIR | compare A.png B.png | tokens TEXT"),
+        _ => bail!("usage: rustyui-backend serve [--listen ADDR] [--idle S] [--exit-idle S] [--models DIR] [--out DIR] [--frontend DIR] [--prefix NAME] [--mirror HOST:DIR] [--writer GGUF] [--no-video] | write IDEA --model GGUF | run GRAPH.json --out DIR | from-png IMG.png --out DIR | compare A.png B.png | tokens TEXT\nSDXL run, from-png and serve: [--keep-unet | --park-unet | --pin-unet] [--phased] [--independent] [--verify-resize] [--half-final (approximate)]"),
     }
 }

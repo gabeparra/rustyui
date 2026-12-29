@@ -74,6 +74,7 @@ const KEEP: usize = 300;
 
 #[derive(Clone)]
 struct Job {
+    sdxl: crate::sdxl::Options,
     id: String,
     /// ComfyUI's number: the queue runs the lowest first (a prompt queued at the front takes
     /// minus the next number)
@@ -159,6 +160,7 @@ struct State {
 }
 
 struct Server {
+    sdxl: crate::sdxl::Options,
     st: Mutex<State>,
     cv: Condvar,
     /// when the last request came in, and how many are being answered (for --exit-idle)
@@ -184,6 +186,7 @@ struct Server {
 
 /// `rustyui-backend serve`'s flags.
 pub struct Options {
+    pub sdxl: crate::sdxl::Options,
     pub listen: String,
     pub out: PathBuf,
     pub idle: u64,
@@ -388,12 +391,18 @@ fn run_jobs(srv: &Arc<Server>) -> (String, Instant) {
             }
         };
         let result = (|| {
+            // An execution policy owns its cache, including precision and CLIP rounding state.
+            if engine.as_ref().is_some_and(|e| e.sdxl != job.sdxl) {
+                engine = None;
+            }
             if engine.is_none() {
-                engine = Some(Engine::new(&srv.out)?);
+                engine = Some(Engine::new(&srv.out, job.sdxl)?);
             }
             let e = engine.as_mut().unwrap();
             e.pnginfo = job.extra.clone();
-            e.run_outputs(job.graph.clone(), Some(&job.outputs), each)
+            let result = e.run_outputs(job.graph.clone(), Some(&job.outputs), each);
+            crate::profile::report();
+            result
         })();
         let (node, class) = crate::progress::last_node().unwrap_or_default();
         let secs = t.elapsed().as_secs_f64();
@@ -1197,6 +1206,10 @@ fn queue_prompt(srv: &Arc<Server>, req: tiny_http::Request, body: &[u8]) {
         let error = json!({"type": "no_prompt", "message": "No prompt provided", "details": "No prompt provided", "extra_info": {}});
         return json_reply(req, 400, json!({"error": error, "node_errors": {}}));
     };
+    let sdxl = match srv.sdxl.request(&parsed["extra_data"]) {
+        Ok(options) => options,
+        Err(e) => return refuse_prompt(req, "invalid_sdxl_options", &format!("{e:#}")),
+    };
     let asked_id = match parsed.get("prompt_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(p)) if jobs::valid_job_id(p) => Some(p.clone()),
@@ -1319,7 +1332,7 @@ fn queue_prompt(srv: &Arc<Server>, req: tiny_http::Request, body: &[u8]) {
     save_ui(srv, &mut s);
     // ComfyUI's queue is a heap on the number: the lowest runs first (equal ones in turn here)
     let at = s.queue.iter().position(|j| j.number > number).unwrap_or(s.queue.len());
-    s.queue.insert(at, Job { id: id.clone(), number, graph: g, extra, extra_data, outputs });
+    s.queue.insert(at, Job { sdxl, id: id.clone(), number, graph: g, extra, extra_data, outputs });
     emit_status(s.queue.len() + usize::from(s.running.is_some()));
     s.last = Instant::now();
     wake(srv, &mut s);
@@ -1644,7 +1657,7 @@ fn activated_listener() -> Result<Option<std::net::TcpListener>> {
 }
 
 pub fn serve(o: Options) -> Result<()> {
-    let Options { listen, out, idle, exit_idle, frontend, prefix, mirror, writer, no_video } = o;
+    let Options { sdxl, listen, out, idle, exit_idle, frontend, prefix, mirror, writer, no_video } = o;
     let activated = activated_listener()?;
     let exit_idle = exit_idle.or(activated.as_ref().map(|_| 120));
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
@@ -1662,6 +1675,7 @@ pub fn serve(o: Options) -> Result<()> {
         e["error"] = json!("the backend stopped before this prompt finished; its picture, if any, is in the output folder");
     }
     let srv = Arc::new(Server {
+        sdxl,
         st: Mutex::new(State {
             queue: VecDeque::new(),
             writes: VecDeque::new(),
@@ -1921,7 +1935,15 @@ mod tests {
 
     #[test]
     fn prompts_from_inside_comfyui_skip_the_wait() {
-        let job = |extra: Value| Job { id: "x".into(), number: 0.0, graph: json!({}), extra: vec![], extra_data: extra, outputs: vec![] };
+        let job = |extra: Value| Job {
+            sdxl: Default::default(),
+            id: "x".into(),
+            number: 0.0,
+            graph: json!({}),
+            extra: vec![],
+            extra_data: extra,
+            outputs: vec![],
+        };
         assert!(job(json!({"rustyui_from_comfyui": true})).sent_by_comfyui());
         for extra in [json!({}), json!({"rustyui_from_comfyui": false}), json!({"client_id": "abc"})] {
             assert!(!job(extra.clone()).sent_by_comfyui(), "{extra}");

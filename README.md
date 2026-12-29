@@ -442,6 +442,45 @@ rustyui-backend t2v "a prompt" [options]        # LTX-2.3 text to video (silent 
 rustyui-backend i2v picture.png "a prompt" [options]  # LTX-2.3 image to video
 ```
 
+### SDXL image options
+
+`run`, `from-png` and `serve` accept the same image settings. With no flags, rustyui keeps
+the usual session schedule, releases CLIP before sampling and uses full-precision ESRGAN.
+The two supported CUDA reductions use the CPU filter coefficients. Other sizes and layouts
+still go through the existing resize path.
+
+| Flag | Effect |
+|---|---|
+| `--phased` | For one graph with several single-pass text-to-image outputs, encode the prompts, sample the latents, then release the UNet before decoding. This delays the first image. Separate queue entries stay separate. |
+| `--keep-unet` | Use the measured memory estimates for a single full-frame 1536×1536 VAE encode or decode. The normal eviction and out-of-memory retry still apply. |
+| `--park-unet` | Keep one folded SDXL UNet in system RAM (about 5 GiB) and release the GPU weights for decode. The next sampler restores them. A different checkpoint or model LoRA stack replaces the copy. Classic hook loads bypass it. |
+| `--pin-unet` | Like parking, with asynchronous transfers for large weights. Allows up to 5 GiB of page-locked RAM when at least 21 GiB is available. Set `RUSTYUI_NO_PIN=1` to keep the copy pageable. |
+| `--independent` | Start each graph with a fresh sampling schedule. Reuse unchanged text conditioning as an ordered group. A second sampler in the same graph still sees the model on CUDA. Use this for separate prompts that should match separate launches on the same GPU. |
+| `--verify-resize` | Compare the CUDA result with the CPU output bit for bit for 4096→1536 bilinear and 6144→2048 Lanczos square reductions of a single f32 RGB image. This adds work. |
+| `--half-final` | **Approximate.** Use f16 for a terminal 4× learned upscale of one 1536×1536 image, with f32 blending. Requires one SaveImage and an unshared path, optionally through ImageScale. Can change pixels and increase peak VRAM. |
+
+Choose one residency policy. To override the server flags for one `POST /prompt`, put
+`rustyui_sdxl` in `extra_data` alongside any `extra_pnginfo`. The object replaces the
+server defaults for that request. Omitted booleans are false and `unet` defaults to `auto`.
+Changing the policy starts a clean engine session so cached tensors cannot cross precision modes.
+
+```json
+{
+  "extra_data": {
+    "rustyui_sdxl": {
+      "unet": "park",
+      "independent": true
+    }
+  }
+}
+```
+
+`unet` accepts `auto`, `keep`, `park` or `pin`. The boolean fields are `phased`, `independent`,
+`verify_resize` and `half_final`. For per-request kernel timings start the server with
+`RUSTYUI_PROFILE=1`. Synchronization adds overhead, so measure throughput separately.
+
+### Other commands
+
 `t2v` and `i2v` take `--width` (448), `--height` (640), `--frames` (49), `--fps` (30), `--steps`
 (8), `--seed` and `--out FILE.mp4`; `i2v` also takes `--strength` (1), how firmly the first frame
 holds the picture, as ComfyUI's `LTXVImgToVideoInplace` holds it. The `debug-*` commands compare

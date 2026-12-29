@@ -20,7 +20,40 @@ fn run_conv(c: &Conv2d, x: &Tensor, nhwc: bool) -> Result<Tensor> {
     Ok(if nhwc { c.forward_nhwc(x)? } else { c.forward(x)? })
 }
 
+/// Diagnostic stage captures also need the pre-activation tensor.
+fn activated(c: &Conv2d, x: Tensor, nhwc: bool, capture: Option<&mut dyn FnMut(&Tensor) -> Result<()>>) -> Result<Tensor> {
+    if let (false, None, Some(bias), DType::F32, 1) = (nhwc, capture.as_ref(), &c.b, x.dtype(), c.stride) {
+        return Ok(crate::profile::time("conv2d + leaky", x.device(), || crate::kernels::esrgan_conv_leaky(&x, &c.w, bias, c.padding))?);
+    }
+    let y = run_conv(c, &x, nhwc)?;
+    drop(x);
+    if let Some(stage) = capture {
+        stage(&y)?;
+    }
+    leaky(&y)
+}
+
 impl Rdb {
+    /// A tile is a single NCHW picture. The input to each of the first
+    /// four convolutions is a prefix of the next input. Append just the
+    /// new channels. Every operation uses the same CUDA stream.
+    fn forward_into(&self, x: &Tensor, buf: &Tensor) -> Result<Tensor> {
+        let mut channels = x.dim(1)?;
+        buf.slice_set(&x.squeeze(0)?.contiguous()?, 0, 0)?;
+        for (i, c) in self.convs.iter().enumerate() {
+            anyhow::ensure!(channels == c.w.dim(1)?, "unexpected ESRGAN block width");
+            let input = buf.narrow(0, 0, channels)?.unsqueeze(0)?;
+            if i == 4 {
+                let y = c.forward(&input)?;
+                return Ok((y.affine(0.2, 0.0)? + x)?);
+            }
+            let y = activated(c, input, false, None)?;
+            buf.slice_set(&y.squeeze(0)?.contiguous()?, 0, channels)?;
+            channels += y.dim(1)?;
+        }
+        bail!("RDB without conv5")
+    }
+
     fn forward(&self, x: &Tensor, nhwc: bool) -> Result<Tensor> {
         let mut feats = vec![x.clone()];
         for (i, c) in self.convs.iter().enumerate() {
@@ -38,8 +71,31 @@ impl Rdb {
 }
 
 fn leaky(x: &Tensor) -> Result<Tensor> {
-    // LeakyReLU(0.2): max(x, 0.2x) for these values
+    // Reuse the existing f32 activation kernel. One less full-size
+    // allocation at 64 channels and 2048 by 2048 saves a GiB.
+    if x.device().is_cuda() && x.dtype() == DType::F32 && x.is_contiguous() && x.elem_count() <= u32::MAX as usize {
+        return Ok(crate::kernels::torch_leaky_relu_f32(x, 0.2)?);
+    }
     Ok(x.maximum(&x.affine(0.2, 0.0)?)?)
+}
+
+/// Write each planar rectangle using Candle's strided 2-D copy. The source
+/// contains the completed sum for this tile. Keep the overlap order identical.
+/// Both tensors are private to the single-image, inference-only upscaler.
+fn write_tile(dst: &Tensor, tile: &Tensor, y: usize, x: usize) -> Result<()> {
+    let (b, c, h, w) = dst.dims4()?;
+    let (tb, tc, th, tw) = tile.dims4()?;
+    if b != 1 || tb != 1 || tc != c || th > h || tw > w || y > h - th || x > w - tw || !dst.is_contiguous() {
+        bail!("upscaler: invalid canvas or tile bounds");
+    }
+    let canvas = dst.flatten_all()?;
+    let pixels = tile.contiguous()?.flatten_all()?;
+    for channel in 0..c {
+        let rows = canvas.narrow(0, (channel * h + y) * w, th * w)?.reshape((th, w))?;
+        let src = pixels.narrow(0, channel * th * tw, th * tw)?.reshape((th, tw))?;
+        rows.slice_set(&src, 1, x)?;
+    }
+    Ok(())
 }
 
 pub struct Esrgan {
@@ -60,6 +116,33 @@ fn conv(sd: &HashMap<String, Tensor>, p: &str, dev: &Device) -> Result<Conv2d> {
 }
 
 impl Esrgan {
+    /// A separate set of weights for the final image only. Keep the cached
+    /// full-precision model for any upscale followed by a second denoise.
+    pub fn half_for_output(&self) -> Result<Self> {
+        let cast = |c: &Conv2d| -> Result<Conv2d> {
+            Ok(Conv2d {
+                w: c.w.to_dtype(DType::F16)?,
+                b: c.b.as_ref().map(|b| b.to_dtype(DType::F16)).transpose()?,
+                stride: c.stride,
+                padding: c.padding,
+            })
+        };
+        let block = |b: &Rdb| -> Result<Rdb> { Ok(Rdb { convs: b.convs.iter().map(cast).collect::<Result<_>>()? }) };
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for [a, b, c] in &self.blocks {
+            blocks.push([block(a)?, block(b)?, block(c)?]);
+        }
+        Ok(Self {
+            first: cast(&self.first)?,
+            blocks,
+            trunk: cast(&self.trunk)?,
+            up: self.up.iter().map(cast).collect::<Result<_>>()?,
+            hr: cast(&self.hr)?,
+            last: cast(&self.last)?,
+            scale: self.scale,
+        })
+    }
+
     pub fn load(path: &Path, dev: &Device) -> Result<Self> {
         let mut tensors = candle_core::pickle::read_all(path).with_context(|| format!("read {}", path.display()))?;
         if tensors.iter().any(|(k, _)| k.starts_with("params_ema.")) {
@@ -101,45 +184,55 @@ impl Esrgan {
     }
 
     fn forward(&self, x: &Tensor, nhwc: bool) -> Result<Tensor> {
-        self.forward_with(x, nhwc, &mut |_, _| Ok(()))
+        self.forward_with(x, nhwc, false, &mut |_, _| Ok(()))
     }
 
     /// The model as spandrel's ImageModelDescriptor calls it: the output clamped to [0, 1], so in
     /// tiled_scale each tile is clamped before the tiles are blended
     fn call(&self, x: &Tensor, nhwc: bool) -> Result<Tensor> {
-        Ok(self.forward(x, nhwc)?.clamp(0f32, 1f32)?)
+        // Cast the tile, never the full canvas. Blending stays in f32.
+        let tile = x.to_dtype(self.first.w.dtype())?;
+        Ok(self.forward(&tile, nhwc)?.to_dtype(DType::F32)?.clamp(0f32, 1f32)?)
     }
 
     /// The model as spandrel's Sequential runs it, `stage` seeing each top-level module's output
     /// under its index there: 0 the first conv, 1 the trunk with its shortcut, then each upsample,
     /// conv and LeakyReLU, the HR conv and its LeakyReLU, and the last conv.
-    fn forward_with(&self, x: &Tensor, nhwc: bool, stage: &mut dyn FnMut(usize, &Tensor) -> Result<()>) -> Result<Tensor> {
+    fn forward_with(&self, x: &Tensor, nhwc: bool, capture: bool, stage: &mut dyn FnMut(usize, &Tensor) -> Result<()>) -> Result<Tensor> {
+        crate::profile::scope("esrgan");
         let fea = run_conv(&self.first, x, nhwc)?;
         stage(0, &fea)?;
         let mut h = fea.clone();
-        for [a, b, c] in &self.blocks {
-            let o = c.forward(&b.forward(&a.forward(&h, nhwc)?, nhwc)?, nhwc)?;
-            h = (o.affine(0.2, 0.0)? + &h)?;
+        let (n, _, height, width) = h.dims4()?;
+        let reuse = !nhwc && n == 1 && h.device().is_cuda() && !self.blocks.is_empty();
+        if reuse {
+            let channels = self.blocks[0][0].convs[4].w.dim(1)?;
+            let buf = Tensor::zeros((channels, height, width), h.dtype(), h.device())?;
+            for [a, b, c] in &self.blocks {
+                let o = c.forward_into(&b.forward_into(&a.forward_into(&h, &buf)?, &buf)?, &buf)?;
+                h = (o.affine(0.2, 0.0)? + &h)?;
+            }
+        } else {
+            for [a, b, c] in &self.blocks {
+                let o = c.forward(&b.forward(&a.forward(&h, nhwc)?, nhwc)?, nhwc)?;
+                h = (o.affine(0.2, 0.0)? + &h)?;
+            }
         }
-        let mut h = (run_conv(&self.trunk, &h, nhwc)? + &fea)?;
+        h = (run_conv(&self.trunk, &h, nhwc)? + &fea)?;
         drop(fea);
         stage(1, &h)?;
         let mut k = 2;
         for u in &self.up {
             let wide = crate::kernels::upsample2x(&h)?;
+            drop(h);
             stage(k, &wide)?;
-            let y = run_conv(u, &wide, nhwc)?;
-            drop(wide);
-            stage(k + 1, &y)?;
-            h = leaky(&y)?;
-            drop(y);
+            let mut save = |y: &Tensor| stage(k + 1, y);
+            h = activated(u, wide, nhwc, if capture { Some(&mut save) } else { None })?;
             stage(k + 2, &h)?;
             k += 3;
         }
-        let y = run_conv(&self.hr, &h, nhwc)?;
-        stage(k, &y)?;
-        let h = leaky(&y)?;
-        drop(y);
+        let mut save = |y: &Tensor| stage(k, y);
+        h = activated(&self.hr, h, nhwc, if capture { Some(&mut save) } else { None })?;
         stage(k + 1, &h)?;
         let out = run_conv(&self.last, &h, nhwc)?;
         stage(k + 2, &out)?;
@@ -164,12 +257,12 @@ impl Esrgan {
             }
         };
         let (oh, ow) = (h * s, w * s);
-        let mut out = Tensor::zeros((1, 3, oh, ow), DType::F32, dev)?;
-        let mut div = Tensor::zeros((1, 1, oh, ow), DType::F32, dev)?;
+        let out = Tensor::zeros((1, 3, oh, ow), DType::F32, dev)?;
+        let div = Tensor::zeros((1, 1, oh, ow), DType::F32, dev)?;
         for py in positions(h) {
             for px in positions(w) {
-                let y0 = py.min(h - overlap);
-                let x0 = px.min(w - overlap);
+                let y0 = py.min(h.saturating_sub(overlap));
+                let x0 = px.min(w.saturating_sub(overlap));
                 let th = tile.min(h - y0);
                 let tw = tile.min(w - x0);
                 let ps = self.call(&image.narrow(2, y0, th)?.narrow(3, x0, tw)?, nhwc)?;
@@ -197,9 +290,9 @@ impl Esrgan {
                 let mask = mask.narrow(2, 0, ly)?.narrow(3, 0, lx)?;
                 let add = ps.broadcast_mul(&mask)?;
                 let cur = out.narrow(2, uy, ly)?.narrow(3, ux, lx)?;
-                out = out.slice_assign(&[0..1, 0..3, uy..uy + ly, ux..ux + lx], &(cur + add)?)?;
+                write_tile(&out, &(cur + add)?, uy, ux)?;
                 let curd = div.narrow(2, uy, ly)?.narrow(3, ux, lx)?;
-                div = div.slice_assign(&[0..1, 0..1, uy..uy + ly, ux..ux + lx], &(curd + mask)?)?;
+                write_tile(&div, &(curd + mask)?, uy, ux)?;
             }
         }
         Ok(out.broadcast_div(&div)?.clamp(0f32, 1f32)?)
@@ -234,7 +327,7 @@ pub fn debug_esrgan(model: &Path, refs: &Path, dev: &Device) -> Result<()> {
         let wins = tile["windows"].as_object().cloned().unwrap_or_default();
         let mut seen = vec![];
         let out = up
-            .forward_with(&get(&format!("tile{i}.in"))?, nhwc, &mut |k, t| {
+            .forward_with(&get(&format!("tile{i}.in"))?, nhwc, true, &mut |k, t| {
                 if let Some(w) = wins.get(&format!("model.{k}")) {
                     let w: Vec<usize> = serde_json::from_value(w.clone())?;
                     seen.push((k, t.narrow(2, w[0], w[2])?.narrow(3, w[1], w[3])?));
@@ -252,4 +345,23 @@ pub fn debug_esrgan(model: &Path, refs: &Path, dev: &Device) -> Result<()> {
     let image = get("image")?.permute((0, 3, 1, 2))?.contiguous()?;
     report("ImageUpscaleWithModel", &up.upscale(&image, nhwc)?.permute((0, 2, 3, 1))?, &get("result")?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_copy_respects_planes_offsets_and_neighbors() -> Result<()> {
+        let dst = Tensor::zeros((1, 2, 3, 4), DType::F32, &Device::Cpu)?;
+        let src = Tensor::arange(1f32, 13f32, &Device::Cpu)?.reshape((1, 2, 2, 3))?.narrow(3, 1, 2)?;
+        write_tile(&dst, &src, 1, 2)?;
+        assert_eq!(
+            dst.flatten_all()?.to_vec1::<f32>()?,
+            [0., 0., 0., 0., 0., 0., 2., 3., 0., 0., 5., 6., 0., 0., 0., 0., 0., 0., 8., 9., 0., 0., 11., 12.]
+        );
+        assert!(write_tile(&dst, &src, 2, 2).is_err());
+        assert!(write_tile(&dst, &src, 0, 3).is_err());
+        Ok(())
+    }
 }

@@ -8,6 +8,7 @@ use crate::controlnet::{ControlApply, ControlNet};
 use crate::model::{self, File, HookGroup, Source};
 use crate::prompt::Embeddings;
 use crate::sampling::{self, Denoise, Discrete};
+use crate::sdxl::{self, UnetPolicy};
 use crate::unet::{timestep_embedding, Unet};
 use crate::upscale::Esrgan;
 use crate::vae::{Decoder, Encoder};
@@ -161,6 +162,10 @@ enum Val {
 }
 
 pub struct Engine {
+    pub sdxl: sdxl::Options,
+    final_upscale: Option<String>,
+    // Cold execution order matters. Only the first encode gets unrounded adapter weights.
+    previous_text: Option<Vec<u64>>,
     pub dev: Device,
     models: PathBuf,
     out_dir: PathBuf,
@@ -201,6 +206,8 @@ pub struct Engine {
     /// encoders loaded with the LoRA patches settled, so a reload starts settled
     clip_settled: std::collections::HashSet<String>,
     unet: Option<LoadedUnet>,
+    // One exact SDXL stack, folded once on CUDA. Host storage belongs to the same session as the model files.
+    parked_unet: Option<(String, model::ParkedUnet)>,
     /// the SDXL VAE's decoder and encoder and the last upscale model, by file: like the text
     /// encoders and the UNet they stay on the card between nodes and graphs while there is room
     /// for what runs next (Engine::make_room), as ComfyUI keeps its loaded models
@@ -298,7 +305,7 @@ fn dump_val(key: &str, v: &Val, d: &mut HashMap<String, Tensor>) -> Result<()> {
 }
 
 impl Engine {
-    pub fn new(out_dir: &Path) -> Result<Self> {
+    pub fn new(out_dir: &Path, sdxl: sdxl::Options) -> Result<Self> {
         let dev = Device::new_cuda(0)?;
         let models = crate::paths::models_dir();
         let sms = {
@@ -307,6 +314,9 @@ impl Engine {
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32
         };
         Ok(Engine {
+            sdxl,
+            final_upscale: None,
+            previous_text: None,
             dev,
             embs: Embeddings::new(vec![models.join("embeddings")]),
             models,
@@ -331,6 +341,7 @@ impl Engine {
             sigmas_on_card: std::collections::HashSet::new(),
 
             unet: None,
+            parked_unet: None,
             vae_dec: None,
             vae_enc: None,
             esrgan: None,
@@ -560,6 +571,9 @@ impl Engine {
         let (class, inp) = self.node(id)?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         class.hash(&mut h);
+        if self.final_upscale.as_deref() == Some(id) {
+            "half-final".hash(&mut h);
+        }
         let mut keys: Vec<&String> = inp.keys().collect();
         keys.sort();
         for k in keys {
@@ -859,7 +873,17 @@ impl Engine {
                         m
                     }
                 };
+                let half = self.final_upscale.as_deref() == Some(id);
                 let run = |model: &Esrgan| -> Result<Tensor> {
+                    let converted;
+                    let model = if half {
+                        anyhow::ensure!(img.dims4()? == (1, 3, 1536, 1536) && model.scale == 4, "unexpected final upscale dimensions");
+                        eprintln!("[engine] final ESRGAN using f16, f32 blend");
+                        converted = model.half_for_output()?;
+                        &converted
+                    } else {
+                        model
+                    };
                     let mut outs = vec![];
                     for i in 0..img.dim(0)? {
                         outs.push(model.upscale(&img.narrow(0, i, 1)?, nhwc)?);
@@ -980,6 +1004,26 @@ impl Engine {
             self.timings.push(("bicubic resize".to_string(), t.elapsed().as_secs_f64()));
             return Ok(Tensor::from_vec(out, (b, 3, h, w), &self.dev)?);
         }
+        // Preserve the standard path outside the two measured reductions.
+        // In verify mode both implementations see the identical input tensor.
+        let test = if b == 1
+            && ih == iw
+            && h == w
+            && matches!((method, iw, w), ("bilinear", 4096, 1536) | ("lanczos", 6144, 2048))
+            && img.device().is_cuda()
+            && img.dtype() == DType::F32
+            && img.dim(1)? == 3
+        {
+            let resized = crate::kernels::sdxl_resize(img, method, w)?;
+            self.dev.synchronize()?;
+            self.timings.push((format!("{method} device resize"), t.elapsed().as_secs_f64()));
+            if !self.sdxl.verify_resize {
+                return Ok(resized);
+            }
+            Some(resized)
+        } else {
+            None
+        };
         let data = img.permute((0, 2, 3, 1))?.flatten_all()?.to_vec1::<f32>()?;
         let mut out = Vec::with_capacity(b * h * w * 3);
         for i in 0..b {
@@ -994,6 +1038,13 @@ impl Engine {
             }
         }
         let t2 = Tensor::from_vec(out, (b, h, w, 3), &self.dev)?.permute((0, 3, 1, 2))?.contiguous()?;
+        if let Some(check) = test {
+            let standard = t2.flatten_all()?.to_vec1::<f32>()?;
+            let candidate = check.flatten_all()?.to_vec1::<f32>()?;
+            let changed = standard.iter().zip(&candidate).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            anyhow::ensure!(standard.len() == candidate.len() && changed == 0, "{method} differs at {changed} samples");
+            eprintln!("[engine] {method} device resize verified {} samples", standard.len());
+        }
         self.timings.push((format!("{method} resize"), t.elapsed().as_secs_f64()));
         Ok(t2)
     }
@@ -1196,6 +1247,11 @@ impl Engine {
         // CFGGuider.inner_set_conds: a conditioning with hooks swaps the model for the classic
         // ModelPatcher's copy of it (DynamicVRAM does not run hooks)
         let classic = all.iter().any(|c| c.props.hooks.is_some());
+        // A second seed can reuse the embeddings and denoiser. Release the two
+        // encoders before loading the UNet, even when it is already resident.
+        if self.clip.take().is_some() {
+            self.dev.synchronize()?;
+        }
         self.load_unet(m, classic)?;
         {
             // the sampler's activations: about 64 KiB a latent pixel for each of the two CFG
@@ -1392,7 +1448,11 @@ impl Engine {
         let img = img.narrow(2, (h % 8) / 2, ch)?.narrow(3, (w % 8) / 2, cw)?.contiguous()?;
         // VAE.memory_used_encode: 1767 bytes a pixel for the SDXL VAE in bf16, ComfyUI's estimate
         let (b, _, _, _) = img.dims4()?;
-        let enc = self.vae_encoder(path, 1767 * 2 * b * ch * cw)?;
+        // On one 1536-square SDXL frame the unfused ComfyUI estimate
+        // evicted the denoiser before each pass on a 16 GiB Ada. This build
+        // frees VAE temporaries early. Retain headroom and the OOM retry.
+        let need = if (b, ch, cw) == (1, 1536, 1536) && self.sdxl.unet == UnetPolicy::Keep { 5376 << 20 } else { 1767 * 2 * b * ch * cw };
+        let enc = self.vae_encoder(path, need)?;
         let z = match enc.encode(&img, nhwc) {
             Err(e) if ltx_nodes::is_oom(&e) && self.room_after_oom(Keep::VaeEnc)? => enc.encode(&img, nhwc)?,
             r => r?,
@@ -1472,7 +1532,8 @@ impl Engine {
         let t = Instant::now();
         // VAE.memory_used_decode: 2178 * 64 bytes a latent pixel for the SDXL VAE in bf16
         let (b, _, h, w) = z.dims4()?;
-        let dec = self.vae_decoder(path, 2178 * 64 * 2 * b * h * w)?;
+        let need = if (b, h, w) == (1, 192, 192) && self.sdxl.unet == UnetPolicy::Keep { 6272 << 20 } else { 2178 * 64 * 2 * b * h * w };
+        let dec = self.vae_decoder(path, need)?;
         let img = match dec.decode(z) {
             Err(e) if ltx_nodes::is_oom(&e) && self.room_after_oom(Keep::VaeDec)? => dec.decode(z)?,
             r => r?,
@@ -1516,6 +1577,11 @@ impl Engine {
     fn vae_decoder(&mut self, path: &Path, need: usize) -> Result<Rc<Decoder>> {
         if self.vae_dec.as_ref().is_some_and(|(p, _)| p != path) {
             self.vae_dec = None;
+        }
+        // Release the denoiser before allocating full-resolution VAE buffers.
+        // A later sampler can restore the already-patched weights.
+        if self.parked_unet.is_some() && self.unet.take().is_some() {
+            self.dev.synchronize()?;
         }
         self.make_room(need, Keep::VaeDec)?;
         Ok(match &self.vae_dec {
@@ -1562,8 +1628,20 @@ impl Engine {
         }
         let dev = self.dev.clone();
         let weights = std::cell::RefCell::new(HashMap::new());
+        let park = !classic && dev.is_cuda() && matches!(self.sdxl.unet, UnetPolicy::Park | UnetPolicy::Pin);
+        if self.parked_unet.as_ref().is_some_and(|(k, _)| !park || *k != key) {
+            self.parked_unet = None;
+        }
+        let cpu = std::cell::RefCell::new(model::ParkedUnet::new(self.sdxl.unet == UnetPolicy::Pin && self.parked_unet.is_none()));
+        let restore = self.parked_unet.is_some();
         let base = {
-            let patching = model::Patching { classic, record: classic.then_some(&weights), ..Default::default() };
+            let patching = model::Patching {
+                classic,
+                record: classic.then_some(&weights),
+                parked: self.parked_unet.as_ref().map(|(_, weights)| weights),
+                save_to_host: (park && !restore).then_some(&cpu),
+                ..Default::default()
+            };
             let src = Source {
                 file: &file,
                 map: model::unet_map(),
@@ -1578,7 +1656,26 @@ impl Engine {
         };
         self.dev.synchronize()?;
         self.vram();
-        self.timings.push((format!("load unet (+loras{})", if classic { ", classic patching" } else { "" }), t.elapsed().as_secs_f64()));
+        if park && !restore {
+            let host = cpu.into_inner();
+            eprintln!("[engine] parked UNet, {} MiB page-locked", host.pinned_bytes >> 20);
+            self.parked_unet = Some((key.clone(), host));
+        }
+        let label = if restore {
+            "restore unet from host".to_owned()
+        } else {
+            format!(
+                "load unet (+loras{})",
+                if classic {
+                    ", classic patching"
+                } else if park {
+                    ", host copy"
+                } else {
+                    ""
+                }
+            )
+        };
+        self.timings.push((label, t.elapsed().as_secs_f64()));
         self.unet = Some(LoadedUnet { key, base, weights, hooked: vec![], controlnets: vec![] });
         for (p, _) in &m.loras {
             self.report_unused(p)?;
@@ -1873,6 +1970,9 @@ impl<'a> CfgDenoiser<'a> {
         let m = lcm(lc, lu);
         // ComfyUI's limit on padding by repetition is 4x; RUSTYUI_BATCH_CFG=1 lifts it (same maths, one pass)
         let batched = !skip_uncond && (m / lc.min(lu) <= 4 || std::env::var_os("RUSTYUI_BATCH_CFG").is_some());
+        if crate::profile::enabled() {
+            eprintln!("[profile] CFG tokens {lc}/{lu}, batched={batched}, skip_uncond={skip_uncond}");
+        }
         let fit =
             |t: &Tensor, len: usize| -> Result<Tensor> { Ok(if batched && len < m { t.repeat((1, m / len, 1))? } else { t.clone() }) };
         Ok(CfgDenoiser {
@@ -2358,12 +2458,36 @@ impl Engine {
         }
         // ComfyUI's execution_cached: the nodes whose outputs the last graphs left in the cache
         let ids: Vec<String> = self.graph.keys().cloned().collect();
+        if self.sdxl.phased {
+            sdxl::validate_phased(&self.graph)?;
+        }
+        self.final_upscale = self.sdxl.half_final.then(|| sdxl::final_upscale(&self.graph, &outputs)).transpose()?;
+        let text = self.sdxl.independent.then(|| self.prepare_independent(&outputs)).transpose()?;
         let cached: Vec<String> = ids.into_iter().filter(|id| self.signature(id, 0).is_ok_and(|s| self.cache.contains_key(&s))).collect();
         crate::progress::cached(&cached);
         let mut result = vec![];
-        for id in self.comfy_order(&outputs)? {
+        let order = self.comfy_order(&outputs)?;
+        if self.sdxl.phased {
+            self.sample_before_decode(&order)?;
+        }
+        let mut retire = if self.graph.values().any(|n| n["class_type"] == "ImageUpscaleWithModel") {
+            let live: std::collections::HashSet<_> = self.sigs.values().copied().collect();
+            self.cache.retain(|k, _| live.contains(k));
+            sdxl::last_uses(&self.graph, &order)
+        } else {
+            HashMap::new()
+        };
+        for id in order {
             let before = self.saved.len();
             self.eval(&id)?;
+            if let Some(done) = retire.remove(&id) {
+                for from in done {
+                    if let Some(sig) = self.sigs.get(&from) {
+                        self.cache.remove(sig);
+                    }
+                    self.memo.remove(&(from, 0));
+                }
+            }
             if outputs.contains(&id) {
                 let files = self.saved[before..].to_vec();
                 each(&id, &files);
@@ -2379,7 +2503,49 @@ impl Engine {
             candle_core::safetensors::save(&d, PathBuf::from(&path))?;
             eprintln!("[engine] {} node tensors written to {}", d.len(), PathBuf::from(path).display());
         }
+        self.previous_text = text;
         Ok(result)
+    }
+
+    /// Reproduce the first sampler's CPU schedule, leaving later passes on CUDA. Never reuse a
+    /// latent that would skip this transition. Reuse text only as a complete, ordered group.
+    fn prepare_independent(&mut self, outputs: &[String]) -> Result<Vec<u64>> {
+        self.sigmas_on_card.clear();
+        let previous = self.previous_text.take();
+        let mut cache = std::mem::take(&mut self.cache);
+        let mut text = vec![];
+        for id in self.comfy_order(outputs)? {
+            if sdxl::is_text(&self.graph[&id]["class_type"]) {
+                text.push(self.signature(&id, 0)?);
+            }
+        }
+        if previous.as_ref() == Some(&text) && text.iter().all(|s| cache.contains_key(s)) {
+            cache.retain(|sig, _| text.contains(sig));
+            self.cache = cache;
+        } else {
+            self.clip = None;
+            self.clip_prepared.clear();
+            self.clip_settled.clear();
+        }
+        Ok(text)
+    }
+
+    fn sample_before_decode(&mut self, order: &[String]) -> Result<()> {
+        for id in order {
+            if sdxl::is_text(&self.graph[id]["class_type"]) {
+                self.eval(id)?;
+            }
+        }
+        self.clip = None;
+        self.dev.synchronize()?;
+        for id in order {
+            if matches!(self.graph[id]["class_type"].as_str(), Some("KSampler" | "KSamplerAdvanced")) {
+                self.eval(id)?;
+            }
+        }
+        self.unet = None;
+        self.dev.synchronize()?;
+        Ok(())
     }
 
     /// Drops every cached model (VRAM back to the pool).
@@ -2392,6 +2558,7 @@ impl Engine {
         self.ltx_te = None;
         self.ltx_dit = None;
         self.unet = None;
+        self.parked_unet = None;
     }
 }
 

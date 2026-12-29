@@ -23,7 +23,7 @@ fn lanczos(x: f64) -> f64 {
 }
 
 /// precompute_coeffs + normalize_coeffs_8bpc: (ksize, [(xmin, xlen)], fixed-point weights)
-fn coeffs(in_size: usize, out_size: usize) -> (usize, Vec<(usize, usize)>, Vec<i32>) {
+pub(crate) fn coeffs(in_size: usize, out_size: usize) -> (usize, Vec<(usize, usize)>, Vec<i32>) {
     let (in0, in1) = (0.0f64, in_size as f64);
     let scale = (in1 - in0) / out_size as f64;
     let filterscale = scale.max(1.0);
@@ -141,7 +141,7 @@ pub fn resize_lanczos(rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> V
 /// their weights. The source position is `scale * (i + 0.5) - 0.5` with `scale = input / output`,
 /// one fused multiply-add as torch's CPU build computes it, clamped at 0; past the last row or
 /// column the second index is the first one again.
-fn bilinear_axis(input: usize, output: usize) -> Vec<(usize, usize, f32, f32)> {
+pub(crate) fn bilinear_axis(input: usize, output: usize) -> Vec<(usize, usize, f32, f32)> {
     let scale = input as f32 / output as f32;
     (0..output)
         .map(|i| {

@@ -214,6 +214,55 @@ pub struct Source<'a> {
     pub patching: Patching<'a>,
 }
 
+enum HostWeight {
+    Pageable(Tensor),
+    Pinned(crate::kernels::PinnedWeight),
+}
+
+/// One folded SDXL stack. Other checkpoints and hook loads cannot share it.
+pub struct ParkedUnet {
+    weights: HashMap<String, HostWeight>,
+    pin: bool,
+    pub pinned_bytes: usize,
+}
+
+impl ParkedUnet {
+    pub fn new(pin: bool) -> Self {
+        let pin = pin && std::env::var_os("RUSTYUI_NO_PIN").is_none() && crate::ltx::mem_available() >= 21usize << 30;
+        Self { weights: HashMap::new(), pin, pinned_bytes: 0 }
+    }
+
+    fn save(&mut self, name: &str, t: &Tensor) -> Result<()> {
+        let t = t.contiguous()?;
+        let bytes = t.elem_count() * t.dtype().size_in_bytes();
+        // Avoid a page-locked allocation per tiny bias. Keep the total bounded
+        // and fall back to ordinary RAM if the driver declines a reservation.
+        if self.pin && bytes >= 256 << 10 && self.pinned_bytes + bytes <= 5usize << 30 {
+            match crate::kernels::PinnedWeight::save(&t) {
+                Ok(weight) => {
+                    self.pinned_bytes += bytes;
+                    self.weights.insert(name.to_owned(), HostWeight::Pinned(weight));
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.pin = false;
+                    eprintln!("[engine] using pageable RAM for remaining UNet weights: {e}");
+                }
+            }
+        }
+        self.weights.insert(name.to_owned(), HostWeight::Pageable(t.to_device(&Device::Cpu)?.detach()));
+        Ok(())
+    }
+
+    fn restore(&self, name: &str, dev: &Device) -> Result<Option<Tensor>> {
+        Ok(match self.weights.get(name) {
+            None => None,
+            Some(HostWeight::Pageable(t)) => Some(t.to_device(dev)?),
+            Some(HostWeight::Pinned(t)) => Some(t.restore(dev)?),
+        })
+    }
+}
+
 /// How a load patches its weights beyond DynamicVRAM's fold of `loras` (the default: none of this)
 #[derive(Default)]
 pub struct Patching<'a> {
@@ -232,6 +281,9 @@ pub struct Patching<'a> {
     pub base: Option<&'a RefCell<HashMap<String, Tensor>>>,
     /// Where every weight this load hands out is kept by name, for a later `base`
     pub record: Option<&'a RefCell<HashMap<String, Tensor>>>,
+    /// Exact CPU copies of the final, already folded weights for one SDXL stack.
+    pub parked: Option<&'a ParkedUnet>,
+    pub save_to_host: Option<&'a RefCell<ParkedUnet>>,
 }
 
 impl Source<'_> {
@@ -253,6 +305,10 @@ impl Source<'_> {
     }
 
     pub fn weight_opt(&self, name: &str) -> Result<Option<Tensor>> {
+        if let Some(cache) = self.patching.parked {
+            // Optional biases absent on the initial load must remain absent.
+            return cache.restore(name, self.dev);
+        }
         if let Some(base) = self.patching.base {
             let Some(w) = base.borrow().get(name).cloned() else { return Ok(None) };
             return Ok(Some(match name.strip_suffix(".weight") {
@@ -266,6 +322,9 @@ impl Source<'_> {
             Some(stem) if !self.loras.is_empty() => self.patch(t, stem)?,
             _ => t,
         };
+        if let Some(store) = self.patching.save_to_host {
+            store.borrow_mut().save(name, &t)?;
+        }
         if let Some(r) = self.patching.record {
             r.borrow_mut().insert(name.to_string(), t.clone());
         }
@@ -611,6 +670,19 @@ pub fn clip_g_map() -> Box<dyn Fn(&str) -> Mapped> {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn parked_weights_preserve_views_and_absent_biases() -> Result<()> {
+        let mut host = ParkedUnet::new(false);
+        let t = Tensor::arange(0f32, 12f32, &Device::Cpu)?.reshape((3, 4))?.narrow(1, 1, 2)?.to_dtype(DType::F16)?;
+        host.save("a.weight", &t)?;
+        assert!(host.restore("a.bias", &Device::Cpu)?.is_none());
+        let got = host.restore("a.weight", &Device::Cpu)?.unwrap();
+        assert_eq!(got.dtype(), DType::F16);
+        assert_eq!(got.dims(), &[3, 2]);
+        assert_eq!(got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?, [1., 2., 5., 6., 9., 10.]);
+        Ok(())
+    }
 
     /// The byte ranges File::upload reads (whole tensors, and rows cut from them) are the bytes
     /// the mapping holds, at offsets of every alignment

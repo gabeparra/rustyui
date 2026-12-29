@@ -4209,3 +4209,117 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 }
+
+/// Reuse the reference coefficients on both axes. Only the two square
+/// reductions in the tested single-image graph can enter these kernels.
+pub fn sdxl_resize(x: &Tensor, method: &str, size: usize) -> Result<Tensor> {
+    let (b, c, h, w) = x.dims4()?;
+    if b != 1
+        || c != 3
+        || h != w
+        || x.dtype() != DType::F32
+        || !matches!((method, w, size), ("bilinear", 4096, 1536) | ("lanczos", 6144, 2048))
+    {
+        candle_core::bail!("unexpected hires resize input")
+    }
+    let dev = cuda_dev(x)?;
+    let mut axis = Vec::new();
+    if method == "bilinear" {
+        for (i, j, a, b) in crate::resample::bilinear_axis(w, size) {
+            axis.extend([i as u32, j as u32, a.to_bits(), b.to_bits()]);
+        }
+    } else {
+        let (n, bounds, weights) = crate::resample::coeffs(w, size);
+        for ((start, count), row) in bounds.into_iter().zip(weights.chunks_exact(n)) {
+            if start + count > w || count > n {
+                candle_core::bail!("invalid filter bounds")
+            }
+            axis.extend([start as u32, count as u32]);
+            axis.extend(row.iter().map(|&v| v as u32));
+        }
+    }
+    let stride = (axis.len() / size) as i32;
+    let weight = Tensor::from_vec(axis, (size, stride as usize), x.device())?;
+    let (wg, wl) = weight.storage_and_layout();
+    let taps = on_gpu(&wg)?.as_cuda_slice::<u32>()?.slice(contiguous(wl, "filter")?..);
+    let xc = x.contiguous()?;
+    let (xg, xl) = xc.storage_and_layout();
+    let xv = on_gpu(&xg)?.as_cuda_slice::<f32>()?.slice(contiguous(xl, "picture")?..);
+    let (input, output) = (w as i32, size as i32);
+    let n = 3 * size * size;
+    // The dimensions are bounded above. Every launched kernel writes all
+    // its outputs before the single stream consumes or releases them.
+    let result = unsafe { dev.alloc::<f32>(n)? };
+    let cfg = LaunchConfig::for_num_elems(n as u32);
+    if method == "bilinear" {
+        let f = dev.get_or_load_custom_func("sdxl_bilinear", "rustyui_ops", PTX)?;
+        let mut k = f.builder();
+        k.arg(&xv).arg(&taps).arg(&result).arg(&input).arg(&output);
+        unsafe { k.launch(cfg) }.w()?;
+    } else {
+        let m = 3 * w * size;
+        let tmp = unsafe { dev.alloc::<u8>(m)? };
+        let fx = dev.get_or_load_custom_func("sdxl_lanczos_x", "rustyui_ops", PTX)?;
+        let mut kx = fx.builder();
+        kx.arg(&xv).arg(&taps).arg(&tmp).arg(&input).arg(&output).arg(&stride);
+        unsafe { kx.launch(LaunchConfig::for_num_elems(m as u32)) }.w()?;
+        let fy = dev.get_or_load_custom_func("sdxl_lanczos_y", "rustyui_ops", PTX)?;
+        let mut ky = fy.builder();
+        ky.arg(&tmp).arg(&taps).arg(&result).arg(&input).arg(&output).arg(&stride);
+        unsafe { ky.launch(cfg) }.w()?;
+    }
+    Ok(wrap(CudaStorage::wrap_cuda_slice(result, dev.clone()), (1, 3, size, size)))
+}
+
+/// One NCHW tile. Keep the cuDNN plan and fuse only the two passes after it.
+pub fn esrgan_conv_leaky(x: &Tensor, w: &Tensor, bias: &Tensor, padding: usize) -> Result<Tensor> {
+    let y = cudnn_conv(x, w, &[padding; 2], &[1; 2], &[1; 2])?;
+    let (b, c, h, width) = y.dims4()?;
+    if b != 1 || c != bias.elem_count() || c > 65535 || h * width > i32::MAX as usize || !y.device().same_device(bias.device()) {
+        candle_core::bail!("invalid ESRGAN bias or tile")
+    }
+    let dev = cuda_dev(&y)?;
+    {
+        let (yg, yl) = y.storage_and_layout();
+        let (bg, bl) = bias.storage_and_layout();
+        let yv = f32_view(&yg, yl, "tile")?;
+        let bv = f32_view(&bg, bl, "bias")?;
+        let hw = (h * width) as i32;
+        let mut cfg = LaunchConfig::for_num_elems(hw as u32);
+        cfg.grid_dim.1 = c as u32;
+        let f = dev.get_or_load_custom_func("esrgan_bias_leaky", "rustyui_ops", PTX)?;
+        let mut k = f.builder();
+        k.arg(&yv).arg(&bv).arg(&hw);
+        // cudnn_conv allocated y above. No other tensor aliases it, and this
+        // launch and all subsequent reads are ordered on the same stream.
+        unsafe { k.launch(cfg) }.w()?;
+    }
+    Ok(y)
+}
+
+/// Folded SDXL UNet weights, kept for the lifetime of a single stack. cudarc
+/// records events on the pinned buffers, including on early return or drop.
+pub struct PinnedWeight {
+    shape: Shape,
+    data: PinnedHostSlice<half::f16>,
+}
+
+impl PinnedWeight {
+    pub fn save(t: &Tensor) -> Result<Self> {
+        let dev = cuda_dev(t)?;
+        let stream = dev.cuda_stream();
+        let (st, layout) = t.storage_and_layout();
+        let start = contiguous(layout, "UNet weight")?;
+        let src = on_gpu(&st)?.as_cuda_slice::<half::f16>()?.slice(start..start + t.elem_count());
+        // All elements are initialized by the copy before any restore can read them.
+        let mut data = unsafe { stream.context().alloc_pinned::<half::f16>(t.elem_count()) }.w()?;
+        stream.memcpy_dtoh(&src, &mut data).w()?;
+        Ok(Self { shape: t.shape().clone(), data })
+    }
+
+    pub fn restore(&self, dev: &candle_core::Device) -> Result<Tensor> {
+        let candle_core::Device::Cuda(d) = dev else { candle_core::bail!("pinned UNet requires CUDA") };
+        let buf = d.cuda_stream().clone_htod(&self.data).w()?;
+        Ok(wrap(CudaStorage::wrap_cuda_slice(buf, d.clone()), self.shape.clone()))
+    }
+}

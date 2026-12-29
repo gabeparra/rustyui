@@ -23,7 +23,11 @@ impl Res {
     /// x + h keeps x's layout (the first operand orders TensorIterator's output)
     fn forward_cl(&self, x: &Tensor, cl: bool) -> Result<Tensor> {
         let h = self.conv1.forward(&self.norm1.forward_silu(x)?)?;
-        let h = self.conv2.forward(&self.norm2.forward_silu(&h)?)?;
+        let h = {
+            let activated = self.norm2.forward_silu(&h)?;
+            drop(h);
+            self.conv2.forward(&activated)?
+        };
         let x = match &self.shortcut {
             Some(c) if cl => c.forward_nhwc(x)?,
             Some(c) => c.forward(x)?,
@@ -165,10 +169,12 @@ impl Decoder {
                 h = b.forward(&h)?;
             }
             if let Some(c) = upsample {
-                h = c.forward(&crate::kernels::upsample2x(&h)?)?;
+                h = crate::kernels::upsample2x(&h)?;
+                h = c.forward(&h)?;
             }
         }
-        let h = self.conv_out.forward(&self.norm_out.forward_silu(&h)?)?;
+        h = self.norm_out.forward_silu(&h)?;
+        h = self.conv_out.forward(&h)?;
         Ok(h.to_dtype(DType::F32)?)
     }
 }

@@ -1826,3 +1826,64 @@ template <typename T> __device__ void upsample2x(const T *x, T *y, int H, int W)
 INSTANTIATE_PASSES(__half, f16)
 INSTANTIATE_PASSES(__nv_bfloat16, bf16)
 INSTANTIATE_PASSES(float, f32)
+
+// The SDXL hires graph reduces a square NCHW float image twice.
+// The host supplies the same precomputed axes as the CPU implementation.
+extern "C" __global__ void sdxl_bilinear(const float* src, const uint32_t* axis,
+                                          float* dst, int input, int output) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 3 * output * output) return;
+    const uint32_t* x = axis + 4 * (i % output);
+    const uint32_t* y = axis + 4 * ((i / output) % output);
+    const float* plane = src + (i / (output * output)) * input * input;
+    const float* a = plane + y[0] * input;
+    const float* b = plane + y[1] * input;
+    const float ax = __uint_as_float(x[2]), bx = __uint_as_float(x[3]);
+    const float top = __fmaf_rn(a[x[0]], ax, __fmul_rn(a[x[1]], bx));
+    const float bot = __fmaf_rn(b[x[0]], ax, __fmul_rn(b[x[1]], bx));
+    dst[i] = __fmaf_rn(top, __uint_as_float(y[2]), __fmul_rn(bot, __uint_as_float(y[3])));
+}
+
+// Fixed-point Pillow coefficients, including the clipped border taps.
+// Accumulate unsigned to match Rust's wrapping_add. The high bit denotes
+// a negative sum. Round and saturate after each axis, as in clip8.
+__device__ __forceinline__ uint8_t sdxl_clip8(uint32_t s) {
+    return (s & 0x80000000u) ? 0 : (uint8_t)min(s >> 22, 255u);
+}
+
+extern "C" __global__ void sdxl_lanczos_x(const float* src, const uint32_t* axis,
+                                           uint8_t* tmp, int input, int output, int stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 3 * input * output) return;
+    const uint32_t* t = axis + stride * (i % output);
+    const float* p = src + (i / output) * input + t[0];
+    uint32_t s = 1u << 21;
+    for (uint32_t k = 0; k < t[1]; ++k) {
+        const float v = __fmul_rn(255.f, p[k]);
+        const uint32_t u = (uint32_t)fminf(255.f, fmaxf(0.f, v));
+        s += u * t[k + 2];
+    }
+    tmp[i] = sdxl_clip8(s);
+}
+
+extern "C" __global__ void sdxl_lanczos_y(const uint8_t* tmp, const uint32_t* axis,
+                                           float* dst, int input, int output, int stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 3 * output * output) return;
+    const uint32_t* t = axis + stride * ((i / output) % output);
+    const uint8_t* p = tmp + ((i / (output * output)) * input + t[0]) * output + i % output;
+    uint32_t s = 1u << 21;
+    for (uint32_t k = 0; k < t[1]; ++k)
+        s += (uint32_t)p[k * output] * t[k + 2];
+    dst[i] = __fdiv_rn((float)sdxl_clip8(s), 255.f);
+}
+
+// The convolution output is private. Apply the bias and activation in place,
+// preserving the two separately rounded f32 operations of the reference.
+extern "C" __global__ void esrgan_bias_leaky(float *x, const float *bias, int hw) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hw) return;
+    float *p = x + (long)blockIdx.y * hw + i;
+    const float v = __fadd_rn(*p, bias[blockIdx.y]);
+    *p = v > 0.f ? v : __fmul_rn(v, 0.2f);
+}

@@ -59,7 +59,7 @@ pub fn report() {
         return;
     }
     TIMES.with(|m| {
-        let m = m.borrow();
+        let m = std::mem::take(&mut *m.borrow_mut());
         let mut rows: Vec<_> = m.iter().collect();
         rows.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
         eprintln!("[profile] section                     total s    calls   ms/call");

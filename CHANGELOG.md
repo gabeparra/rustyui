@@ -8,6 +8,14 @@ All notable changes to rustyui are listed here. The format follows
 
 ### Added
 
+- SDXL can replay eligible denoising steps with `--cuda-graph`, postpone decode with
+  `--phased` and move patched UNet weights to host RAM with `--park-unet` or `--pin-unet`.
+  Use `extra_data.rustyui_sdxl` to choose settings for an individual request.
+- Optional SDXL checkpoint read-ahead and a bounded host cache. `POST /rustyui/offload`
+  releases the GPU session while retaining cached checkpoint bytes.
+- Optional precompiled SDXL kernels and experimental UNet, VAE, feed-forward and
+  ESRGAN paths. See the [validation guide](docs/sdxl-validation.md) for checks and
+  fallbacks. The approximate `--half-final` upscale is a separate opt-in.
 - `comfyui-rustyui/`, a ComfyUI node pack: a **Run on rustyui** node sends the workflow to
   rustyui-backend and shows the result in ComfyUI.
 - The README's install paths, including ComfyUI's official editor (`comfyui-frontend-package`)
@@ -51,6 +59,9 @@ All notable changes to rustyui are listed here. The format follows
 
 ### Fixed
 
+- SDXL tracks CLIP LoRA rounding and the sampling schedule with the checkpoint loader.
+  `--independent` starts each graph with a fresh schedule while preserving the order of
+  samplers within a graph.
 - SDXL: a prompt with weights (`(word:1.2)`) or longer than one 77-token chunk runs CLIP on more
   than one sequence, and the attention read its causal mask past the end for every sequence after
   the first (the mask's batch stride was its size, where torch's expand makes it 0). Such prompts
@@ -70,6 +81,9 @@ All notable changes to rustyui are listed here. The format follows
 
 ### Changed
 
+- SDXL releases unused text and image tensors earlier. ESRGAN reuses tile storage,
+  reads a PyTorch archive directory once per bulk load and can keep supported image
+  reductions on the GPU.
 - rustyui's own editor is served at `/` (the node graph at `/#graph`); `/simple/` redirects there.
   `--frontend DIR` serves a folder at `/` as before, so point it at `frontend/dist` rather than
   `ui/dist`.

@@ -476,6 +476,9 @@ rustyui-backend i2v picture.png "a prompt" [options]  # LTX-2.3 image to video
 
 ### SDXL image options
 
+See [Checking SDXL speed and image fidelity](docs/sdxl-validation.md) for a
+comparison procedure and commands for the optional GPU tests.
+
 `run`, `from-png` and `serve` accept the same image settings. With no flags, rustyui keeps
 the usual session schedule, releases CLIP before sampling and uses full-precision ESRGAN.
 The two supported CUDA reductions use the CPU filter coefficients. Other sizes and layouts

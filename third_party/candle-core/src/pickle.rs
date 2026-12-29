@@ -671,6 +671,13 @@ pub struct TensorInfo {
     pub storage_size: usize,
 }
 
+type PthArchive = zip::ZipArchive<std::io::BufReader<std::fs::File>>;
+
+fn open_archive(path: impl AsRef<std::path::Path>) -> Result<PthArchive> {
+    let file = std::fs::File::open(path)?;
+    Ok(zip::ZipArchive::new(std::io::BufReader::new(file))?)
+}
+
 /// Read the tensor info from a .pth file.
 ///
 /// # Arguments
@@ -682,9 +689,10 @@ pub fn read_pth_tensor_info<P: AsRef<std::path::Path>>(
     verbose: bool,
     key: Option<&str>,
 ) -> Result<Vec<TensorInfo>> {
-    let file = std::fs::File::open(file)?;
-    let zip_reader = std::io::BufReader::new(file);
-    let mut zip = zip::ZipArchive::new(zip_reader)?;
+    tensor_info(&mut open_archive(file)?, verbose, key)
+}
+
+fn tensor_info(zip: &mut PthArchive, verbose: bool, key: Option<&str>) -> Result<Vec<TensorInfo>> {
     let zip_file_names = zip
         .file_names()
         .map(|f| f.to_string())
@@ -753,18 +761,24 @@ pub fn read_pth_tensor_info<P: AsRef<std::path::Path>>(
 pub struct PthTensors {
     tensor_infos: HashMap<String, TensorInfo>,
     path: std::path::PathBuf,
-    // We do not store a zip reader as it needs mutable access to extract data. Instead we
-    // re-create a zip reader for each tensor.
 }
 
 impl PthTensors {
     pub fn new<P: AsRef<std::path::Path>>(path: P, key: Option<&str>) -> Result<Self> {
-        let tensor_infos = read_pth_tensor_info(path.as_ref(), false, key)?;
+        Self::from_archive(path.as_ref(), &mut open_archive(path.as_ref())?, key)
+    }
+
+    fn from_archive(
+        path: &std::path::Path,
+        zip: &mut PthArchive,
+        key: Option<&str>,
+    ) -> Result<Self> {
+        let tensor_infos = tensor_info(zip, false, key)?;
         let tensor_infos = tensor_infos
             .into_iter()
             .map(|ti| (ti.name.to_string(), ti))
             .collect();
-        let path = path.as_ref().to_owned();
+        let path = path.to_owned();
         Ok(Self { tensor_infos, path })
     }
 
@@ -773,14 +787,15 @@ impl PthTensors {
     }
 
     pub fn get(&self, name: &str) -> Result<Option<Tensor>> {
-        use std::io::Read;
-        let tensor_info = match self.tensor_infos.get(name) {
-            None => return Ok(None),
-            Some(tensor_info) => tensor_info,
+        let Some(info) = self.tensor_infos.get(name) else {
+            return Ok(None);
         };
-        // We hope that the file has not changed since first reading it.
-        let zip_reader = std::io::BufReader::new(std::fs::File::open(&self.path)?);
-        let mut zip = zip::ZipArchive::new(zip_reader)?;
+        // Lazy callers can read concurrently without sharing a file cursor.
+        Self::read_tensor(&mut open_archive(&self.path)?, info).map(Some)
+    }
+
+    fn read_tensor(zip: &mut PthArchive, tensor_info: &TensorInfo) -> Result<Tensor> {
+        use std::io::Read;
         let mut reader = zip.by_name(&tensor_info.path)?;
         let is_fortran_contiguous = tensor_info.layout.is_fortran_contiguous();
         let rank = tensor_info.layout.shape().rank();
@@ -814,9 +829,9 @@ impl PthTensors {
             // Permute (transpose) the dimensions, e.g. Shape(4, 3, 2) -> Shape(2, 3, 4)
             let dim_indices_reversed: Vec<_> = (0..rank).rev().collect();
             let tensor = tensor.permute(dim_indices_reversed)?;
-            Ok(Some(tensor))
+            Ok(tensor)
         } else {
-            Ok(Some(tensor))
+            Ok(tensor)
         }
     }
 }
@@ -831,15 +846,14 @@ pub fn read_all_with_key<P: AsRef<std::path::Path>>(
     path: P,
     key: Option<&str>,
 ) -> Result<Vec<(String, Tensor)>> {
-    let pth = PthTensors::new(path, key)?;
-    let tensor_names = pth.tensor_infos.keys();
-    let mut tensors = Vec::with_capacity(tensor_names.len());
-    for name in tensor_names {
-        if let Some(tensor) = pth.get(name)? {
-            tensors.push((name.to_string(), tensor))
-        }
-    }
-    Ok(tensors)
+    // A bulk load owns the cursor. Parse the central directory just once,
+    // and keep metadata and tensor bytes on the same open file.
+    let mut zip = open_archive(path.as_ref())?;
+    let pth = PthTensors::from_archive(path.as_ref(), &mut zip, key)?;
+    pth.tensor_infos
+        .into_iter()
+        .map(|(name, info)| Ok((name, PthTensors::read_tensor(&mut zip, &info)?)))
+        .collect()
 }
 
 /// Read all the tensors from a PyTorch pth file.

@@ -13,7 +13,7 @@ opt-level = 3
 debug = false
 
 # Local Candle changes include f32 accumulation for half-precision cuDNN convolutions,
-# GPU cache cleanup, optional native CUDA modules, and loading complex64 tensors as
-# f32 pairs for SAM3's RoPE tables.
+# GPU cache cleanup, optional native CUDA modules, a shared archive for bulk .pth reads,
+# and loading complex64 tensors as f32 pairs for SAM3's RoPE tables.
 [patch.crates-io]
 candle-core = { path = "third_party/candle-core" }

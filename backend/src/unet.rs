@@ -16,16 +16,19 @@ pub(crate) struct ResBlock {
 }
 
 impl ResBlock {
-    fn forward(&self, x: &Tensor, emb: &Tensor) -> Result<Tensor> {
-        let e = self.emb.forward(&crate::kernels::torch_silu(emb)?)?.to_dtype(x.dtype())?.unsqueeze(2)?.unsqueeze(3)?;
+    fn forward(&self, x: &Tensor, activated_emb: &Tensor) -> Result<Tensor> {
+        let e = self.emb.forward(activated_emb)?.to_dtype(x.dtype())?.unsqueeze(2)?.unsqueeze(3)?;
         // the convolution's bias and the embedding in one pass over its output
         let h = self.in_conv.forward_plus(&self.in_norm.forward_silu(x)?, &e)?;
-        let h = self.out_conv.forward(&self.out_norm.forward_silu(&h)?)?;
-        let skip = match &self.skip {
-            Some(c) => c.forward(x)?,
-            None => x.clone(),
+        let normalized = self.out_norm.forward_silu(&h)?;
+        drop(h);
+        let h = self.out_conv.without_bias(&normalized)?;
+        drop(normalized);
+        let (skip, skip_bias) = match &self.skip {
+            Some(c) => (c.without_bias(x)?, c.b.as_ref()),
+            None => (x.clone(), None),
         };
-        Ok(crate::kernels::add(&skip, &h)?)
+        Ok(crate::kernels::residual_planes(&skip, skip_bias, &h, self.out_conv.b.as_ref())?)
     }
 }
 
@@ -203,18 +206,45 @@ struct Block {
     ff_out: Linear,
 }
 
+fn add_norm(a: &Tensor, b: &Tensor, norm: &LayerNorm) -> Result<(Tensor, Tensor)> {
+    let fused = crate::profile::time("add + layer_norm", a.device(), || crate::kernels::add_norm_f16(a, b, &norm.w, &norm.b, norm.eps))?;
+    if let Some(pair) = fused {
+        return Ok(pair);
+    }
+    let sum = crate::kernels::add(a, b)?;
+    let out = norm.forward(&sum)?;
+    Ok((sum, out))
+}
+
 impl Block {
-    fn forward(&self, x: &Tensor, ctx: &Tensor, couple: Option<(&CoupleCall, (usize, usize))>) -> Result<Tensor> {
-        let n = self.norm1.forward(x)?;
-        let x = crate::kernels::add(&self.attn1.forward(&n, &n)?, x)?;
-        let n = self.norm2.forward(&x)?;
-        let a2 = match couple {
-            Some((cc, latent)) => self.attn2.forward_couple(&n, cc, latent)?,
-            None => self.attn2.forward_cross(&n, ctx)?,
+    // Defer the last residual add to the next block's first normalization.
+    // Taking ownership here lets the previous block's buffers go promptly.
+    fn forward(
+        &self,
+        input: Tensor,
+        delta: Option<Tensor>,
+        ctx: &Tensor,
+        couple: Option<(&CoupleCall, (usize, usize))>,
+    ) -> Result<(Tensor, Tensor)> {
+        let (x, n) = {
+            let (base, n) = match delta {
+                Some(d) => add_norm(&input, &d, &self.norm1)?,
+                None => (input.clone(), self.norm1.forward(&input)?),
+            };
+            drop(input);
+            add_norm(&self.attn1.forward(&n, &n)?, &base, &self.norm2)?
         };
-        let x = crate::kernels::add(&a2, &x)?;
+        let (x, n) = {
+            let a2 = match couple {
+                Some((cc, latent)) => self.attn2.forward_couple(&n, cc, latent)?,
+                None => self.attn2.forward_cross(&n, ctx)?,
+            };
+            drop(n);
+            add_norm(&a2, &x, &self.norm3)?
+        };
         // GEGLU: value * gelu(gate), the projection's two halves
-        let h = self.ff_in.forward(&self.norm3.forward(&x)?)?;
+        let h = self.ff_in.forward(&n)?;
+        drop(n);
         let h = crate::profile::time("geglu", h.device(), || {
             if h.device().is_cuda() {
                 crate::kernels::geglu(&h)
@@ -223,7 +253,7 @@ impl Block {
                 h.narrow(2, 0, half)? * h.narrow(2, half, half)?.gelu_erf()?
             }
         })?;
-        Ok(crate::kernels::add(&x, &self.ff_out.forward(&h)?)?)
+        Ok((x, self.ff_out.forward(&h)?))
     }
 }
 
@@ -239,8 +269,14 @@ impl Transformer {
         let (_, _, h, w) = x.dims4()?;
         let mut t = crate::kernels::planes_to_tokens(&self.norm.forward(x)?)?;
         t = self.proj_in.forward(&t)?;
+        let mut delta = None;
         for blk in &self.blocks {
-            t = blk.forward(&t, ctx, couple)?;
+            let (base, change) = blk.forward(t, delta, ctx, couple)?;
+            t = base;
+            delta = Some(change);
+        }
+        if let Some(change) = delta {
+            t = crate::kernels::add(&t, &change)?;
         }
         t = self.proj_out.forward(&t)?;
         // back to feature maps and the residual in one pass
@@ -418,6 +454,7 @@ impl Unet {
         })
     }
 
+    /// The embedding has already passed through the shared SiLU.
     pub(crate) fn run(layers: &[Layer], h: Tensor, emb: &Tensor, ctx: &Tensor, out_shape: Option<(usize, usize)>) -> Result<Tensor> {
         Self::run_couple(layers, h, emb, ctx, out_shape, None)
     }
@@ -490,6 +527,8 @@ impl Unet {
         let temb = crate::kernels::torch_timestep_embedding(t, self.model_channels, dev)?.to_dtype(dt)?;
         let emb = self.time2.forward(&crate::kernels::torch_silu(&self.time1.forward(&temb)?)?)?;
         let emb = (emb + self.label2.forward(&crate::kernels::torch_silu(&self.label1.forward(y)?)?)?)?;
+        // Every residual block projects the same activated time and label embedding.
+        let emb = crate::kernels::torch_silu(&emb)?;
         let mut hs = vec![];
         let mut h = x.clone();
         let (_, _, lh, lw) = x.dims4()?;
@@ -565,6 +604,7 @@ pub fn debug_unet(ckpt: &std::path::Path, refs: &std::path::Path, dev: &Device) 
     let ours = crate::graph::adm_for_debug(&y.narrow(0, 0, 1)?.narrow(1, 0, 1280)?, w8, h8, dev)?;
     report("y (sizes, rustyui's)", &ours.narrow(1, 1280, 1536)?, &y.narrow(0, 0, 1)?.narrow(1, 1280, 1536)?)?;
     let emb = (get16("time_embed")? + get16("label_emb")?)?;
+    let emb = crate::kernels::torch_silu(&emb)?;
     let ctx = get16("unet.context")?;
     // the blocks, each on ComfyUI's input for it
     let shape = |n: &str| -> Result<(usize, usize)> {
@@ -654,7 +694,8 @@ pub fn debug_unet(ckpt: &std::path::Path, refs: &std::path::Path, dev: &Device) 
         report("tb: ff.net.0.proj", &blk.ff_in.forward(&get16(&format!("{q}.norm3"))?)?, &get(&format!("{q}.ff.net.0.proj"))?)?;
         report("tb: GEGLU", &crate::kernels::geglu(&get16(&format!("{q}.ff.net.0.proj"))?)?, &get(&format!("{q}.ff.net.0"))?)?;
         report("tb: ff.net.2", &blk.ff_out.forward(&get16(&format!("{q}.ff.net.2.in"))?)?, &get(&format!("{q}.ff.net.2"))?)?;
-        report("tb: whole block (their input)", &blk.forward(&get16(&format!("{q}.in"))?, &ctx, None)?, &get(&q)?)?;
+        let (base, change) = blk.forward(get16(&format!("{q}.in"))?, None, &ctx, None)?;
+        report("tb: whole block (their input)", &crate::kernels::add(&base, &change)?, &get(&q)?)?;
         report("st: proj_out", &tr.proj_out.forward(&get16(&format!("{p}.proj_out.in"))?)?, &get(&format!("{p}.proj_out"))?)?;
     }
     Ok(())

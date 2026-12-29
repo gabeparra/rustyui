@@ -157,15 +157,24 @@ impl Conv2d {
         self.conv_plus(x, nhwc, None)
     }
 
-    fn conv_plus(&self, x: &Tensor, nhwc: bool, e: Option<&Tensor>) -> Result<Tensor> {
+    /// Leave the bias to a following fused residual operation.
+    pub(crate) fn without_bias(&self, x: &Tensor) -> Result<Tensor> {
+        crate::profile::time("conv2d", x.device(), || self.convolve(x, false))
+    }
+
+    fn convolve(&self, x: &Tensor, nhwc: bool) -> Result<Tensor> {
         // torch's cuDNN convolution, the plan chosen as torch chooses it (kernels::cudnn_conv)
-        let cout = self.w.dim(0)?;
         let (p, s) = (self.padding, self.stride);
-        let y = if nhwc {
-            crate::kernels::cudnn_conv_nhwc(x, &self.w, &[p, p], &[s, s], &[1, 1])?
+        if nhwc {
+            crate::kernels::cudnn_conv_nhwc(x, &self.w, &[p, p], &[s, s], &[1, 1])
         } else {
-            crate::kernels::cudnn_conv(x, &self.w, &[p, p], &[s, s], &[1, 1])?
-        };
+            crate::kernels::cudnn_conv(x, &self.w, &[p, p], &[s, s], &[1, 1])
+        }
+    }
+
+    fn conv_plus(&self, x: &Tensor, nhwc: bool, e: Option<&Tensor>) -> Result<Tensor> {
+        let cout = self.w.dim(0)?;
+        let y = self.convolve(x, nhwc)?;
         match (&self.b, e) {
             (Some(b), e) => crate::kernels::add_planes(&y, &b.reshape((1, cout, 1, 1))?, e),
             (None, Some(e)) => crate::kernels::add_planes(&y, e, None),

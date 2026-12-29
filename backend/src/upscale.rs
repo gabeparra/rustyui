@@ -34,6 +34,36 @@ fn activated(c: &Conv2d, x: Tensor, nhwc: bool, capture: Option<&mut dyn FnMut(&
 }
 
 impl Rdb {
+    /// The first channels hold the residual input. Subsequent convolutions
+    /// append their activations, then conv5 updates the prefix in place.
+    fn update_prefix(&self, buf: &Tensor, width: usize, last: bool) -> Result<()> {
+        use crate::kernels::EsrganStore;
+        let capacity = buf.dim(0)?.checked_sub(width).context("missing ESRGAN skip space")?;
+        let mut channels = width;
+        for (i, c) in self.convs.iter().enumerate() {
+            let residual = i == 4;
+            let (out, input, _, _) = c.w.dims4()?;
+            anyhow::ensure!(input == channels && (!residual || out == width), "unexpected ESRGAN block width");
+            let x = buf.narrow(0, 0, input)?.unsqueeze(0)?;
+            anyhow::ensure!(input <= capacity, "ESRGAN features overlap the skip");
+            let (dst, op) = if !residual {
+                anyhow::ensure!(channels + out <= capacity, "ESRGAN output overlaps the skip");
+                (buf.narrow(0, channels, out)?, EsrganStore::Append)
+            } else if last {
+                (buf.clone(), EsrganStore::GroupResidual)
+            } else {
+                (buf.narrow(0, 0, width)?, EsrganStore::Residual)
+            };
+            let bias = c.b.as_ref().context("missing ESRGAN bias")?;
+            crate::profile::time("conv2d + store", buf.device(), || {
+                let y = crate::kernels::cudnn_conv(&x, &c.w, &[c.padding; 2], &[c.stride; 2], &[1; 2])?;
+                dst.inplace_op3(&y, bias, &op)
+            })?;
+            channels += out;
+        }
+        Ok(())
+    }
+
     /// A tile is a single NCHW picture. The input to each of the first
     /// four convolutions is a prefix of the next input. Append just the
     /// new channels. Every operation uses the same CUDA stream.
@@ -207,10 +237,27 @@ impl Esrgan {
         let reuse = !nhwc && n == 1 && h.device().is_cuda() && !self.blocks.is_empty();
         if reuse {
             let channels = self.blocks[0][0].convs[4].w.dim(1)?;
-            let buf = Tensor::zeros((channels, height, width), h.dtype(), h.device())?;
-            for [a, b, c] in &self.blocks {
-                let o = c.forward_into(&b.forward_into(&a.forward_into(&h, &buf)?, &buf)?, &buf)?;
-                h = (o.affine(0.2, 0.0)? + &h)?;
+            let direct = h.dtype() == DType::F32 && self.blocks.iter().flatten().all(|b| b.convs.iter().all(|c| c.b.is_some()));
+            if direct {
+                // Keep the group input after the growing feature prefix. Only
+                // the first group needs initialization from outside this buffer.
+                let features = h.dim(1)?;
+                let buf = Tensor::zeros((channels + features, height, width), h.dtype(), h.device())?;
+                let start = h.squeeze(0)?;
+                buf.slice_set(&start, 0, 0)?;
+                buf.slice_set(&start, 0, channels)?;
+                for [a, b, c] in &self.blocks {
+                    a.update_prefix(&buf, features, false)?;
+                    b.update_prefix(&buf, features, false)?;
+                    c.update_prefix(&buf, features, true)?;
+                }
+                h = buf.narrow(0, 0, features)?.unsqueeze(0)?;
+            } else {
+                let buf = Tensor::zeros((channels, height, width), h.dtype(), h.device())?;
+                for [a, b, c] in &self.blocks {
+                    let o = c.forward_into(&b.forward_into(&a.forward_into(&h, &buf)?, &buf)?, &buf)?;
+                    h = (o.affine(0.2, 0.0)? + &h)?;
+                }
             }
         } else {
             for [a, b, c] in &self.blocks {
@@ -350,6 +397,49 @@ pub fn debug_esrgan(model: &Path, refs: &Path, dev: &Device) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_dense_block_matches_each_residual() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let make = |n: usize| -> Result<Tensor> {
+            let data: Vec<f32> = (0..n).map(|i| (((i * 37) % 101) as f32 - 50.0) / 4096.0).collect();
+            Ok(Tensor::from_vec(data, n, &dev)?)
+        };
+        let mut convs = vec![];
+        for i in 0..5 {
+            let (input, output) = (64 + 32 * i, if i == 4 { 64 } else { 32 });
+            convs.push(Conv2d {
+                w: make(output * input * 9)?.reshape((output, input, 3, 3))?,
+                b: Some(make(output)?),
+                padding: 1,
+                stride: 1,
+            });
+        }
+        let block = Rdb { convs };
+        let bits = |t: &Tensor| -> Result<Vec<u32>> { Ok(t.flatten_all()?.to_vec1::<f32>()?.into_iter().map(f32::to_bits).collect()) };
+        for (h, w) in [(32, 32), (19, 13)] {
+            let start = make(64 * h * w)?.reshape((1, 64, h, w))?;
+            let mut reference = start.clone();
+            let scratch = Tensor::zeros((256, h, w), DType::F32, &dev)?;
+            scratch.slice_set(&start.squeeze(0)?, 0, 0)?;
+            scratch.slice_set(&start.squeeze(0)?, 0, 192)?;
+            let prefix = scratch.narrow(0, 0, 64)?.unsqueeze(0)?;
+            for _ in 0..2 {
+                let skip = reference.clone();
+                for i in 0..3 {
+                    reference = block.forward(&reference, false)?;
+                    if i == 2 {
+                        reference = (reference.affine(0.2, 0.)? + &skip)?;
+                    }
+                    block.update_prefix(&scratch, 64, i == 2)?;
+                    assert_eq!(bits(&prefix)?, bits(&reference)?);
+                }
+                assert_eq!(bits(&scratch.narrow(0, 192, 64)?)?, bits(&reference)?);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn tile_copy_respects_planes_offsets_and_neighbors() -> Result<()> {

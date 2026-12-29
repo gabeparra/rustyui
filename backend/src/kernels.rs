@@ -262,6 +262,47 @@ pub fn layer_norm(x: &Tensor, gamma: &Tensor, beta: &Tensor, eps: f64) -> Result
     x.contiguous()?.apply_op3_no_bwd(gamma, beta, &LayerNormOp { eps: eps as f32 })
 }
 
+/// SDXL residual plus LayerNorm. The existing kernels cover arbitrary
+/// layouts and widths. Vector loads below require four aligned half values.
+pub(crate) fn add_norm_f16(a: &Tensor, b: &Tensor, w: &Tensor, bias: &Tensor, eps: f64) -> Result<Option<(Tensor, Tensor)>> {
+    let n = a.dim(candle_core::D::Minus1)?;
+    if !matches!(n, 640 | 1280)
+        || a.dims() != b.dims()
+        || w.elem_count() != n
+        || bias.elem_count() != n
+        || !a.device().is_cuda()
+        || a.elem_count() == 0
+        || a.elem_count() / n > i32::MAX as usize
+        || [a, b, w, bias].iter().any(|t| {
+            t.dtype() != DType::F16
+                || !t.device().same_device(a.device())
+                || !t.is_contiguous()
+                || !t.layout().start_offset().is_multiple_of(4)
+        })
+    {
+        return Ok(None);
+    }
+    let dev = cuda_dev(a)?;
+    let (ag, al) = a.storage_and_layout();
+    let (bg, bl) = b.storage_and_layout();
+    let (wg, wl) = w.storage_and_layout();
+    let (ig, il) = bias.storage_and_layout();
+    let av = on_gpu(&ag)?.as_cuda_slice::<half::f16>()?.slice(al.start_offset()..);
+    let bv = on_gpu(&bg)?.as_cuda_slice::<half::f16>()?.slice(bl.start_offset()..);
+    let wv = on_gpu(&wg)?.as_cuda_slice::<half::f16>()?.slice(wl.start_offset()..);
+    let iv = on_gpu(&ig)?.as_cuda_slice::<half::f16>()?.slice(il.start_offset()..);
+    let sum = unsafe { dev.alloc::<half::f16>(a.elem_count())? };
+    let norm = unsafe { dev.alloc::<half::f16>(a.elem_count())? };
+    let cfg = LaunchConfig { grid_dim: ((a.elem_count() / n) as u32, 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
+    let f = dev.get_or_load_custom_func("add_norm_f16", "rustyui_ops", PTX)?;
+    let (width, eps) = (n as i32, eps as f32);
+    let mut k = f.builder();
+    k.arg(&av).arg(&bv).arg(&wv).arg(&iv).arg(&sum).arg(&norm).arg(&width).arg(&eps);
+    // Exactly one block per row, both outputs cover the full row.
+    unsafe { k.launch(cfg) }.w()?;
+    Ok(Some((wrap(CudaStorage::wrap_cuda_slice(sum, dev.clone()), a.shape()), wrap(CudaStorage::wrap_cuda_slice(norm, dev), a.shape()))))
+}
+
 pub fn geglu(h: &Tensor) -> Result<Tensor> {
     h.contiguous()?.apply_op1_no_bwd(&GegluOp { one_value: false })
 }
@@ -320,6 +361,55 @@ pub fn add(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     }
     let st = by_dtype!(a.dtype(), go);
     Ok(wrap(st, a.shape()))
+}
+
+/// (skip + skip_bias) + (h + bias), preserving each convolution's bias rounding.
+pub(crate) fn residual_planes(skip: &Tensor, skip_bias: Option<&Tensor>, h: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+    let (batch, channels, height, width) = h.dims4()?;
+    let hw = height * width;
+    let valid = |x: &Tensor| x.dtype() == DType::F16 && x.device().same_device(h.device()) && x.is_contiguous();
+    let channel_bias = |b: &Tensor| valid(b) && b.elem_count() == channels;
+    let fallback = || {
+        let biased = |x: &Tensor, b: Option<&Tensor>| match b {
+            Some(b) => add_planes(x, &b.reshape((1, x.dim(1)?, 1, 1))?, None),
+            None => Ok(x.clone()),
+        };
+        add(&biased(skip, skip_bias)?, &biased(h, bias)?)
+    };
+    let Some(bias) = bias else { return fallback() };
+    if !h.device().is_cuda()
+        || skip.dims() != h.dims()
+        || !valid(h)
+        || !valid(skip)
+        || !channel_bias(bias)
+        || !skip_bias.is_none_or(channel_bias)
+        || !skip.layout().start_offset().is_multiple_of(8)
+        || !h.layout().start_offset().is_multiple_of(8)
+        || !hw.is_multiple_of(8)
+        || hw > i32::MAX as usize
+        || batch * channels > MAX_GRID_Y
+        || h.elem_count() == 0
+    {
+        return fallback();
+    }
+    let dev = cuda_dev(h)?;
+    let (ag, al) = skip.storage_and_layout();
+    let (bg, bl) = h.storage_and_layout();
+    let (cg, cl) = bias.storage_and_layout();
+    let (dg, dl) = skip_bias.unwrap_or(bias).storage_and_layout();
+    let a = on_gpu(&ag)?.as_cuda_slice::<half::f16>()?.slice(al.start_offset()..);
+    let b = on_gpu(&bg)?.as_cuda_slice::<half::f16>()?.slice(bl.start_offset()..);
+    let c = on_gpu(&cg)?.as_cuda_slice::<half::f16>()?.slice(cl.start_offset()..);
+    let d = on_gpu(&dg)?.as_cuda_slice::<half::f16>()?.slice(dl.start_offset()..);
+    let out = unsafe { dev.alloc::<half::f16>(h.elem_count())? };
+    let cfg = LaunchConfig { grid_dim: (vec_grid(hw), (batch * channels) as u32, 1), block_dim: (VEC_BLOCK, 1, 1), shared_mem_bytes: 0 };
+    let (width, count, projected) = (hw as i32, channels as i32, skip_bias.is_some() as i32);
+    let f = dev.get_or_load_custom_func("residual_planes_f16", "rustyui_ops", PTX)?;
+    let mut k = f.builder();
+    k.arg(&a).arg(&d).arg(&b).arg(&c).arg(&out).arg(&width).arg(&count).arg(&projected);
+    // One block row per plane. Each thread writes eight aligned halves.
+    unsafe { k.launch(cfg) }.w()?;
+    Ok(wrap(CudaStorage::wrap_cuda_slice(out, dev), h.shape()))
 }
 
 /// whether e holds one value for each of x's channels, (1, C, 1, ..), or for each (n, channel), (N, C, 1, ..)
@@ -4188,6 +4278,82 @@ pub fn torch_bgemm_bf16(
 mod tests {
     use super::*;
 
+    #[test]
+    fn add_norm_falls_back_on_cpu() -> Result<()> {
+        let x = Tensor::zeros((1, 640), DType::F16, &candle_core::Device::Cpu)?;
+        assert!(add_norm_f16(&x, &x, &x, &x, 1e-5)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn residual_planes_handles_missing_bias() -> Result<()> {
+        let dev = &candle_core::Device::Cpu;
+        let skip = Tensor::new(&[1f32, -2.], dev)?.reshape((1, 2, 1, 1))?;
+        let bias = Tensor::new(&[3f32, 7.], dev)?;
+        let out = residual_planes(&skip, Some(&bias), &skip, None)?;
+        assert_eq!(out.flatten_all()?.to_vec1::<f32>()?, [5., 3.]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_residual_planes_matches_separate_adds() -> Result<()> {
+        let dev = candle_core::Device::new_cuda(0)?;
+        let make = |n: usize, stride: usize| -> Result<Tensor> {
+            let data: Vec<_> = (0..n).map(|i| half::f16::from_f32(((i * stride) % 997) as f32 / 83.0 - 4.2)).collect();
+            Tensor::from_vec(data, n, &dev)
+        };
+        let bits =
+            |x: &Tensor| -> Result<Vec<u16>> { Ok(x.flatten_all()?.to_vec1::<half::f16>()?.into_iter().map(half::f16::to_bits).collect()) };
+        let (bias, sb) = (make(7, 13)?, make(7, 47)?);
+        for (height, width) in [(52, 76), (26, 38), (3, 5)] {
+            let shape = (2, 7, height, width);
+            let skip = make(14 * height * width, 3)?.reshape(shape)?;
+            let h = make(14 * height * width, 31)?.reshape(shape)?;
+            let rhs = add_planes(&h, &bias.reshape((1, 7, 1, 1))?, None)?;
+            let lhs = add_planes(&skip, &sb.reshape((1, 7, 1, 1))?, None)?;
+            for (skip_bias, reference) in [(None, &skip), (Some(&sb), &lhs)] {
+                let result = residual_planes(&skip, skip_bias, &h, Some(&bias))?;
+                assert_eq!(bits(&result)?, bits(&add(reference, &rhs)?)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_add_norm_matches_both_outputs() -> Result<()> {
+        let dev = candle_core::Device::new_cuda(0)?;
+        let bits =
+            |t: &Tensor| -> Result<Vec<u16>> { Ok(t.flatten_all()?.to_vec1::<half::f16>()?.into_iter().map(half::f16::to_bits).collect()) };
+        // A different inter-warp reduction can change only a few values
+        // per million. Exercise full CFG rows without repeating a short pattern.
+        for (d, rows) in [(640, 7904), (1280, 1976)] {
+            let make = |n: usize, mut seed: u32| -> Result<Tensor> {
+                let values: Vec<_> = (0..n)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        half::f16::from_f32((seed as i32) as f32 / 536870912.0)
+                    })
+                    .collect();
+                Tensor::from_vec(values, n, &dev)
+            };
+            let a = make(rows * d, 31)?.reshape((2, rows / 2, d))?;
+            let b = make(rows * d, 47)?.reshape((2, rows / 2, d))?;
+            let (w, bias) = (make(d, 7)?, make(d, 23)?);
+            let sum = add(&a, &b)?;
+            let reference = layer_norm(&sum, &w, &bias, 1e-5)?;
+            let (actual, norm) = add_norm_f16(&a, &b, &w, &bias, 1e-5)?.expect("fused path");
+            for (name, got, want) in [("sum", actual, sum), ("norm", norm, reference)] {
+                let mismatch = bits(&got)?.iter().zip(bits(&want)?).position(|(a, b)| *a != b);
+                assert_eq!(mismatch, None, "first differing {name} at width {d}");
+            }
+            let offset = make(d + 1, 5)?.narrow(0, 1, d)?;
+            assert!(add_norm_f16(&a, &b, &offset, &bias, 1e-5)?.is_none());
+        }
+        Ok(())
+    }
+
     /// UploadSrc::copy_to gives the same bytes from memory and from the file, in one piece and in
     /// the pieces its threads copy
     #[test]
@@ -4321,5 +4487,63 @@ impl PinnedWeight {
         let candle_core::Device::Cuda(d) = dev else { candle_core::bail!("pinned UNet requires CUDA") };
         let buf = d.cuda_stream().clone_htod(&self.data).w()?;
         Ok(wrap(CudaStorage::wrap_cuda_slice(buf, d.clone()), self.shape.clone()))
+    }
+}
+
+/// Store one biased convolution in a disjoint channel range of the tile's
+/// private workspace. Candle locks the destination for writing and checks
+/// that all three tensors live on the same device.
+pub(crate) enum EsrganStore {
+    Append,
+    Residual,
+    GroupResidual,
+}
+
+impl candle_core::InplaceOp3 for EsrganStore {
+    fn name(&self) -> &'static str {
+        "esrgan-store"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &mut candle_core::CpuStorage,
+        _: &Layout,
+        _: &candle_core::CpuStorage,
+        _: &Layout,
+        _: &candle_core::CpuStorage,
+        _: &Layout,
+    ) -> Result<()> {
+        candle_core::bail!("esrgan-store requires CUDA")
+    }
+
+    fn cuda_fwd(&self, dst: &mut CudaStorage, dl: &Layout, src: &CudaStorage, sl: &Layout, bias: &CudaStorage, bl: &Layout) -> Result<()> {
+        let (batch, c, h, w) = sl.shape().dims4()?;
+        let (channels, dh, dw) = dl.shape().dims3()?;
+        let outer = matches!(self, Self::GroupResidual);
+        if batch != 1
+            || (dh, dw) != (h, w)
+            || (outer && channels < 2 * c)
+            || (!outer && channels != c)
+            || bl.shape().elem_count() != c
+            || c == 0
+            || c > MAX_GRID_Y
+            || h * w == 0
+            || h * w > i32::MAX as usize
+        {
+            candle_core::bail!("invalid ESRGAN output or bias shape")
+        }
+        let f = dst.device().get_or_load_custom_func("esrgan_store", "rustyui_ops", PTX)?;
+        let mut dv = dst.as_cuda_slice_mut::<f32>()?.slice_mut(contiguous(dl, "workspace")?..);
+        let sv = src.as_cuda_slice::<f32>()?.slice(contiguous(sl, "convolution")?..);
+        let bv = bias.as_cuda_slice::<f32>()?.slice(contiguous(bl, "bias")?..);
+        let offset = if outer { ((channels - c) * h * w) as i64 } else { 0 };
+        let (hw, residual) = ((h * w) as i32, (!matches!(self, Self::Append)) as i32);
+        let mut cfg = LaunchConfig::for_num_elems(hw as u32);
+        cfg.grid_dim.1 = c as u32;
+        let mut k = f.builder();
+        k.arg(&mut dv).arg(&sv).arg(&bv).arg(&hw).arg(&residual).arg(&offset);
+        // The prefix and optional tail are disjoint, each with c*h*w elements.
+        unsafe { k.launch(cfg) }.w()?;
+        Ok(())
     }
 }

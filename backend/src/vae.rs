@@ -169,8 +169,18 @@ impl Decoder {
                 h = b.forward(&h)?;
             }
             if let Some(c) = upsample {
+                // CUDA's stream pool keeps freed blocks until a synchronize.
+                // At the last large upsample, release the smaller workspaces
+                // before asking for several full-resolution feature maps.
+                let large = h.device().is_cuda() && h.elem_count() >= (128 << 20);
+                if large {
+                    h.device().synchronize()?;
+                }
                 h = crate::kernels::upsample2x(&h)?;
                 h = c.forward(&h)?;
+                if large {
+                    h.device().synchronize()?;
+                }
             }
         }
         h = self.norm_out.forward_silu(&h)?;

@@ -207,6 +207,7 @@ impl ControlNet {
             None => self.hint_block(hint, nhwc)?,
         };
         let emb = (emb + self.label2.forward(&crate::kernels::torch_silu(&self.label1.forward(y)?)?)?)?;
+        let emb = crate::kernels::torch_silu(&emb)?;
         let mut output = vec![];
         let mut h = x.clone();
         for (i, (blk, zero)) in self.input.iter().zip(&self.zero).enumerate() {

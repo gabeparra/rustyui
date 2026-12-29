@@ -1204,39 +1204,18 @@ extern "C" __global__ void torch_gelu_tanh_mul_f32(const float *gate, const floa
 
 // ── SDXL's CLIP in f32, as ComfyUI runs it ──────────────────────────────────────
 
-// F.layer_norm over rows of N floats (N a multiple of 4, rows 16-byte aligned) as torch's fused kernel
-// computes it (layer_norm_kernel.cu, vectorized_layer_norm_kernel<float, float, rms_norm=false>): a
-// (32, 4) block per row, each thread a Welford pass over the float4s t, t + 128, ... (welford_online,
-// as ltx_layer_norm above), the lanes merged by shuffles down and the warps through shared memory
-// (welford_combine, the thread's own state first), sigma2 / N, rstd = rsqrtf(that + eps), and each
-// output w * (rstd * (x - mean)) + b
-template <typename T>
-__device__ void torch_layer_norm(const T *x, const T *w, const T *b, T *y, int N, float eps) {
-    __shared__ float buf[6];
-    const T *row = x + (long)blockIdx.x * N;
-    T *out = y + (long)blockIdx.x * N;
-    const int numx = blockDim.x * blockDim.y;
-    const int thrx = threadIdx.x + threadIdx.y * blockDim.x;
-    const int nvec = N / 4;
-    // the four values of a step by one aligned load, as torch reads them, when the rows allow it
-    const bool vec = vec_aligned<T>(row) && vec_aligned<T>(out) && vec_aligned<T>(w) && vec_aligned<T>(b);
-    WelfordLN wd{0.f, 0.f, 0.f};
-    for (int i = thrx; i < nvec; i += numx) {
-        Vec4<T> v;
-        if (vec) {
-            v = vload(row + i * 4);
-        } else {
-#pragma unroll
-            for (int ii = 0; ii < 4; ii++) v.v[ii] = row[i * 4 + ii];
-        }
-#pragma unroll
-        for (int ii = 0; ii < 4; ii++) wd = welford_online(to_f<T>(v.v[ii]), wd);
-    }
+__device__ __forceinline__ WelfordLN layer_norm_warp(WelfordLN wd) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         WelfordLN wdB{__shfl_down_sync(0xffffffff, wd.mean, offset), __shfl_down_sync(0xffffffff, wd.sigma2, offset),
                       __shfl_down_sync(0xffffffff, wd.count, offset)};
         wd = welford_combine(wd, wdB);
     }
+    return wd;
+}
+
+__device__ __forceinline__ float2 layer_norm_stats(WelfordLN wd, int N, float eps) {
+    __shared__ float buf[6];
+    wd = layer_norm_warp(wd);
     float *meansigmabuf = buf;
     float *countbuf = buf + blockDim.y;
     for (int offset = blockDim.y / 2; offset > 0; offset /= 2) {
@@ -1260,6 +1239,38 @@ __device__ void torch_layer_norm(const T *x, const T *w, const T *b, T *y, int N
     __syncthreads();
     const float mean = meansigmabuf[0];
     const float rstd = rsqrtf(meansigmabuf[1] + eps);
+    return make_float2(mean, rstd);
+}
+
+// F.layer_norm over rows of N floats (N a multiple of 4, rows 16-byte aligned) as torch's fused kernel
+// computes it (layer_norm_kernel.cu, vectorized_layer_norm_kernel<float, float, rms_norm=false>): a
+// (32, 4) block per row, each thread a Welford pass over the float4s t, t + 128, ... (welford_online,
+// as ltx_layer_norm above), the lanes merged by shuffles down and the warps through shared memory
+// (welford_combine, the thread's own state first), sigma2 / N, rstd = rsqrtf(that + eps), and each
+// output w * (rstd * (x - mean)) + b
+template <typename T>
+__device__ void torch_layer_norm(const T *x, const T *w, const T *b, T *y, int N, float eps) {
+    const T *row = x + (long)blockIdx.x * N;
+    T *out = y + (long)blockIdx.x * N;
+    const int numx = blockDim.x * blockDim.y;
+    const int thrx = threadIdx.x + threadIdx.y * blockDim.x;
+    const int nvec = N / 4;
+    // the four values of a step by one aligned load, as torch reads them, when the rows allow it
+    const bool vec = vec_aligned<T>(row) && vec_aligned<T>(out) && vec_aligned<T>(w) && vec_aligned<T>(b);
+    WelfordLN wd{0.f, 0.f, 0.f};
+    for (int i = thrx; i < nvec; i += numx) {
+        Vec4<T> v;
+        if (vec) {
+            v = vload(row + i * 4);
+        } else {
+#pragma unroll
+            for (int ii = 0; ii < 4; ii++) v.v[ii] = row[i * 4 + ii];
+        }
+#pragma unroll
+        for (int ii = 0; ii < 4; ii++) wd = welford_online(to_f<T>(v.v[ii]), wd);
+    }
+    const float2 stats = layer_norm_stats(wd, N, eps);
+    const float mean = stats.x, rstd = stats.y;
     for (int i = thrx; i < nvec; i += numx) {
         if (vec) {
             const Vec4<T> xv = vload(row + i * 4), wv = vload(w + i * 4), bv = vload(b + i * 4);
@@ -1283,6 +1294,53 @@ extern "C" __global__ void torch_layer_norm_f32(const float *x, const float *w, 
 extern "C" __global__ void layer_norm_f32(const float *x, float *y, const float *w, const float *b, int N, float eps) {
     torch_layer_norm<float>(x, w, b, y, N, eps);
 }
+// SDXL's two inner widths take at most three vectors per thread. Hold
+// those rounded sums in registers through the reduction. The caller
+// guarantees aligned inputs and the same (32, 4) block as torch_layer_norm.
+template <int N>
+__device__ __forceinline__ void residual_norm(const __half *a, const __half *b, const __half *w,
+                                               const __half *bias, __half *sum, __half *norm, float eps) {
+    constexpr int stride = 4 * 128;
+    constexpr int rounds = (N + stride - 1) / stride;
+    const long base = (long)blockIdx.x * N;
+    const int first = (threadIdx.y * 32 + threadIdx.x) * 4;
+    Vec4<__half> values[rounds];
+    WelfordLN wd{0.f, 0.f, 0.f};
+#pragma unroll
+    for (int r = 0; r < rounds; ++r) {
+        const int i = first + r * stride;
+        if (i >= N) break;
+        const auto x = vload(a + base + i), y = vload(b + base + i);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const __half v = __hadd(x.v[j], y.v[j]);
+            values[r].v[j] = v;
+            wd = welford_online(to_f(v), wd);
+        }
+        vstore(sum + base + i, values[r]);
+    }
+    const float2 stats = layer_norm_stats(wd, N, eps);
+#pragma unroll
+    for (int r = 0; r < rounds; ++r) {
+        const int i = first + r * stride;
+        if (i >= N) break;
+        const auto weight = vload(w + i), offset = vload(bias + i);
+        Vec4<__half> out;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float v = stats.y * (to_f(values[r].v[j]) - stats.x);
+            out.v[j] = from_f<__half>(to_f(weight.v[j]) * v + to_f(offset.v[j]));
+        }
+        vstore(norm + base + i, out);
+    }
+}
+
+extern "C" __global__ void add_norm_f16(const __half *a, const __half *b, const __half *w, const __half *bias,
+                                        __half *sum, __half *norm, int N, float eps) {
+    if (N == 640) residual_norm<640>(a, b, w, bias, sum, norm, eps);
+    else residual_norm<1280>(a, b, w, bias, sum, norm, eps);
+}
+
 extern "C" __global__ void layer_norm_f16(const __half *x, __half *y, const __half *w, const __half *b, int N, float eps) {
     torch_layer_norm<__half>(x, w, b, y, N, eps);
 }
@@ -1688,6 +1746,27 @@ template <typename T> __device__ void add_same(const T *a, const T *b, T *y, lon
     for (long i = i0; i < i0 + 8 && i < n; i++) y[i] = from_f<T>(to_f<T>(a[i]) + to_f<T>(b[i]));
 }
 
+// Finish both branches of an SDXL residual block in one pass. The half
+// additions retain both bias rounding points before the final addition.
+extern "C" __global__ void residual_planes_f16(const __half *skip, const __half *sb, const __half *h,
+                                              const __half *hb, __half *out, int width, int channels, int projected) {
+    const int col = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (col >= width) return;
+    const int c = blockIdx.y % channels;
+    const long i = (long)blockIdx.y * width + col;
+    const __half2 bias = __half2half2(hb[c]);
+    const __half2 skip_bias = __half2half2(sb[c]);
+    const auto a = vload(reinterpret_cast<const __half2 *>(skip + i));
+    const auto b = vload(reinterpret_cast<const __half2 *>(h + i));
+    Vec4<__half2> result;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half2 lhs = projected ? __hadd2(a.v[j], skip_bias) : a.v[j];
+        result.v[j] = __hadd2(lhs, __hadd2(b.v[j], bias));
+    }
+    vstore(reinterpret_cast<__half2 *>(out + i), result);
+}
+
 // x (planes, hw) + e, one value of e for each plane (e holds ec values, plane p takes e[p % ec]: a
 // bias for each channel, or a value for each (n, channel)). A block row per plane. With e2 (ec2
 // values, 0 for none) a second such add follows, the first sum rounded before it as two kernels
@@ -1886,4 +1965,27 @@ extern "C" __global__ void esrgan_bias_leaky(float *x, const float *bias, int hw
     float *p = x + (long)blockIdx.y * hw + i;
     const float v = __fadd_rn(*p, bias[blockIdx.y]);
     *p = v > 0.f ? v : __fmul_rn(v, 0.2f);
+}
+
+// Write directly into the next convolution's input. The fifth convolution
+// replaces the prefix with the residual sum. Each operation rounds as in
+// the separate bias, affine(0.2, 0.0) and add kernels.
+// The last block in a group also updates its outer skip. The tail of
+// the workspace saves that skip for the next group, outside all conv inputs.
+extern "C" __global__ void esrgan_store(float *dst, const float *conv, const float *bias, int hw,
+                                        int residual, long outer_offset) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hw) return;
+    const long p = (long)blockIdx.y * hw + i;
+    const float v = __fadd_rn(conv[p], bias[blockIdx.y]);
+    if (!residual) {
+        dst[p] = v > 0.f ? v : __fmul_rn(v, 0.2f);
+        return;
+    }
+    float result = __fadd_rn(__fmaf_rn(v, 0.2f, 0.f), dst[p]);
+    if (outer_offset) {
+        result = __fadd_rn(__fmaf_rn(result, 0.2f, 0.f), dst[outer_offset + p]);
+        dst[outer_offset + p] = result;
+    }
+    dst[p] = result;
 }

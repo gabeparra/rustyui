@@ -9,6 +9,7 @@
 //!   GET  /queue, /prompt, /system_stats, /embeddings, /object_info[/<Node>], /view?filename=...
 //!   GET  /progress                                   -> the node running now and its step
 //!   POST /free, /interrupt, /queue, /history, /jobs/<id>/cancel, /upload/image
+//!   POST /rustyui/offload                            -> end GPU session, keep cached raw files until idle
 //!   GET  /ws                                         -> ComfyUI's websocket events
 //!
 //! Each of those answers under /api/ too, as in ComfyUI, and so do the routes ComfyUI's own
@@ -136,6 +137,52 @@ struct WriteJob {
     reply: std::sync::mpsc::Sender<std::result::Result<crate::writer::Written, String>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Release {
+    Gpu,
+    All,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Stopped,
+    Active,
+    Offloaded,
+}
+
+/// The worker can wait without a GPU session while holding only the raw
+/// files requested by /rustyui/offload. All transitions hold the state lock.
+#[derive(Default)]
+struct Worker {
+    phase: Phase,
+    release: Option<Release>,
+    checkpoint_bytes: usize,
+}
+
+impl Worker {
+    fn request_offload(&mut self, busy: bool) -> Option<usize> {
+        if busy || self.release == Some(Release::All) || self.checkpoint_bytes == 0 {
+            return None;
+        }
+        match self.phase {
+            Phase::Stopped => return None,
+            Phase::Active => self.release = Some(Release::Gpu),
+            Phase::Offloaded => {}
+        }
+        Some(self.checkpoint_bytes)
+    }
+
+    /// Keep a full release visible until cleanup has finished. Otherwise
+    /// a simultaneous offload could promise to keep a cache being dropped.
+    fn keep_checkpoints(&mut self, idle: bool) -> bool {
+        if idle {
+            self.release = Some(Release::All);
+        }
+        self.release == Some(Release::Gpu)
+    }
+}
+
 struct State {
     queue: VecDeque<Job>,
     /// prompt-writer requests, served before the next render (they are short and someone waits)
@@ -146,10 +193,8 @@ struct State {
     order: VecDeque<String>,
     /// ComfyUI's prompt counter (the next number)
     number: u64,
-    free: bool,
     last: Instant,
-    /// whether a worker (and with it the models and the CUDA context) is up
-    worker: bool,
+    worker: Worker,
     /// the editor's history: every prompt run here, oldest first, kept in a file
     /// {id, number, title, queued, status, outputs, error, seconds, finished, graph, workflow}
     ui: Vec<Value>,
@@ -286,33 +331,64 @@ fn comfy_yield() {
 /// Starts a worker when there is work and none is up. Call with the state locked.
 fn wake(srv: &Arc<Server>, s: &mut State) {
     srv.cv.notify_all();
-    if !s.worker && (!s.queue.is_empty() || !s.writes.is_empty()) {
-        s.worker = true;
+    if s.worker.phase == Phase::Stopped && (!s.queue.is_empty() || !s.writes.is_empty()) {
+        s.worker.phase = Phase::Active;
         s.cuda = true;
         let srv = srv.clone();
         thread::spawn(move || worker(srv));
     }
 }
 
-/// One GPU session: the jobs run on an inner thread, so its thread-locals (cuBLAS, cuBLASLt and
+struct SessionEnd {
+    why: String,
+    ending: Instant,
+    checkpoints: Vec<crate::model::File>,
+}
+
+/// Each GPU session runs on an inner thread, so its thread-locals (cuBLAS, cuBLASLt and
 /// cuDNN handles and their workspaces) are gone when it ends, then candle's cached kernel
 /// parameters. What stays is the CUDA context itself, about 220 MiB: cuBLAS and cuDNN keep
 /// their own (static) CUDA runtime, which holds it until the process exits, as ComfyUI's does.
 /// The worker is marked down only after all that, and a prompt that came meanwhile starts the
 /// next session.
 fn worker(srv: Arc<Server>) {
-    let (why, ending) = {
-        let srv = srv.clone();
-        thread::spawn(move || run_jobs(&srv)).join().unwrap_or_else(|_| ("a job panicked".to_string(), Instant::now()))
-    };
-    candle_core::cuda_backend::clear_param_cache();
-    // from the worker's decision to stop to here: the engine's drop, then the job thread's end
-    // (its cuBLAS and cuDNN handles and workspaces) and candle's kernel parameters
-    eprintln!("[rustyui] {why}: models released, session ended in {:.1} ms", ending.elapsed().as_secs_f64() * 1e3);
-    let mut s = srv.st.lock().unwrap();
-    s.worker = false;
-    // a prompt that came in while the context was going
-    wake(&srv, &mut s);
+    let mut files = vec![];
+    'sessions: loop {
+        let SessionEnd { why, ending, checkpoints } = {
+            let srv = srv.clone();
+            thread::spawn(move || run_jobs(&srv, files)).join().unwrap_or_else(|_| SessionEnd {
+                why: "a job panicked".into(),
+                ending: Instant::now(),
+                checkpoints: vec![],
+            })
+        };
+        candle_core::cuda_backend::clear_param_cache();
+        eprintln!("[rustyui] {why}: models released, session ended in {:.1} ms", ending.elapsed().as_secs_f64() * 1e3);
+        let mut s = srv.st.lock().unwrap();
+        if !checkpoints.is_empty() {
+            s.worker.checkpoint_bytes = checkpoints.iter().map(|f| f.cached_bytes()).sum();
+            s.worker.phase = Phase::Offloaded;
+            // The same idle deadline still applies. A full release wins
+            // even if it arrived while the CUDA thread was shutting down.
+            while s.worker.release != Some(Release::All) && s.last.elapsed() < Duration::from_secs(srv.idle) {
+                if !s.queue.is_empty() || !s.writes.is_empty() {
+                    s.worker.phase = Phase::Active;
+                    s.worker.release = None;
+                    files = checkpoints;
+                    continue 'sessions;
+                }
+                s = srv.cv.wait_timeout(s, Duration::from_secs(1)).unwrap().0;
+            }
+            s.worker.release = Some(Release::All);
+            drop(s);
+            drop(checkpoints);
+            s = srv.st.lock().unwrap();
+        }
+        s.worker = Worker::default();
+        // A prompt may have arrived during cleanup.
+        wake(&srv, &mut s);
+        return;
+    }
 }
 
 enum Next {
@@ -322,7 +398,7 @@ enum Next {
 
 /// Runs the queue until `idle` seconds pass without work or a /free, and says which and when it
 /// decided to stop.
-fn run_jobs(srv: &Arc<Server>) -> (String, Instant) {
+fn run_jobs(srv: &Arc<Server>, mut checkpoints: Vec<crate::model::File>) -> SessionEnd {
     let mut engine: Option<Engine> = None;
     let mut writer: Option<crate::writer::Writer> = None;
     loop {
@@ -330,25 +406,34 @@ fn run_jobs(srv: &Arc<Server>) -> (String, Instant) {
             let mut s = srv.st.lock().unwrap();
             loop {
                 if let Some(w) = s.writes.pop_front() {
-                    s.free = false;
+                    s.worker.release = None;
+                    s.worker.checkpoint_bytes = 0;
                     break Next::Write(w);
                 }
                 if let Some(j) = s.queue.pop_front() {
                     emit_status(s.queue.len() + 1);
-                    s.free = false;
+                    s.worker.release = None;
                     s.running = Some(j.clone());
                     let id = j.id.clone();
                     ui_update(srv, &mut s, &id, json!({"status": "running", "started": now()}));
                     break Next::Render(j);
                 }
                 let idle = s.last.elapsed() > Duration::from_secs(srv.idle);
-                if idle || s.free {
+                if idle || s.worker.release.is_some() {
                     let ending = Instant::now();
-                    s.free = false;
+                    let keep = s.worker.keep_checkpoints(idle);
                     drop(s);
+                    let checkpoints = if keep { engine.as_mut().map(Engine::take_checkpoints).unwrap_or_default() } else { vec![] };
                     drop(engine);
                     drop(writer);
-                    return (if idle { format!("idle for {}s", srv.idle) } else { "asked to free".to_string() }, ending);
+                    let why = if idle {
+                        format!("idle for {}s", srv.idle)
+                    } else if keep {
+                        "asked to offload".into()
+                    } else {
+                        "asked to free".into()
+                    };
+                    return SessionEnd { why, ending, checkpoints };
                 }
                 s = srv.cv.wait_timeout(s, Duration::from_secs(1)).unwrap().0;
             }
@@ -361,6 +446,7 @@ fn run_jobs(srv: &Arc<Server>) -> (String, Instant) {
                 let answer = (|| {
                     let (model, tokenizer) = srv.writer.clone().ok_or_else(|| anyhow::anyhow!("this backend has no prompt writer"))?;
                     // the writer and a render take turns on the card: the 12B holds about 14 GB
+                    checkpoints.clear();
                     engine = None;
                     if writer.is_none() {
                         writer = Some(crate::writer::Writer::load(&model, &tokenizer, &candle_core::Device::new_cuda(0)?)?);
@@ -397,7 +483,9 @@ fn run_jobs(srv: &Arc<Server>) -> (String, Instant) {
                 engine = None;
             }
             if engine.is_none() {
-                engine = Some(Engine::new(&srv.out, job.sdxl)?);
+                let mut fresh = Engine::new(&srv.out, job.sdxl)?;
+                fresh.resume_checkpoints(std::mem::take(&mut checkpoints));
+                engine = Some(fresh);
             }
             let e = engine.as_mut().unwrap();
             e.pnginfo = job.extra.clone();
@@ -447,6 +535,7 @@ fn run_jobs(srv: &Arc<Server>) -> (String, Instant) {
         // is told the prompt is done
         let mut s = srv.st.lock().unwrap();
         s.running = None;
+        s.worker.checkpoint_bytes = engine.as_ref().map_or(0, Engine::checkpoint_bytes);
         record(&mut s, &job, Value::Object(outputs), Value::Object(meta), success, messages);
         emit_status(s.queue.len());
         ui_update(srv, &mut s, &job.id, ui);
@@ -1531,14 +1620,27 @@ fn handle(srv: &Arc<Server>, mut req: tiny_http::Request) {
         }
         ("GET", "/progress") => json_reply(req, 200, json!({"executing": crate::progress::json()})),
         ("POST", "/free") => {
-            // the worker ends once the current prompt (if any) is done, taking the models and
-            // the CUDA context with it
             let mut s = srv.st.lock().unwrap();
-            let loaded = s.worker;
-            s.free = true;
+            let loaded = s.worker.phase == Phase::Active;
+            s.worker.release = Some(Release::All);
             srv.cv.notify_all();
             drop(s);
             json_reply(req, 200, json!({"loaded": loaded}));
+        }
+        ("POST", "/rustyui/offload") => {
+            let mut s = srv.st.lock().unwrap();
+            let busy = s.running.is_some() || !s.queue.is_empty() || !s.writes.is_empty();
+            let Some(bytes) = s.worker.request_offload(busy) else {
+                drop(s);
+                return json_reply(
+                    req,
+                    409,
+                    json!({"error": {"message": "Offload needs an idle worker with a cached checkpoint. Use /free to release everything."}}),
+                );
+            };
+            srv.cv.notify_all();
+            drop(s);
+            json_reply(req, 200, json!({"checkpoint_cache_bytes": bytes}));
         }
         ("POST", "/interrupt") => {
             // the prompt running stops at its next step or node; with a prompt_id, only if that
@@ -1571,7 +1673,8 @@ fn handle(srv: &Arc<Server>, mut req: tiny_http::Request) {
         ("GET", "/rustyui/status") => {
             let s = srv.st.lock().unwrap();
             let v = json!({
-                "engine": "up", "loaded": s.worker, "running": s.running.is_some() as u8, "pending": s.queue.len(),
+                "engine": "up", "loaded": s.worker.phase == Phase::Active, "running": s.running.is_some() as u8, "pending": s.queue.len(),
+                "checkpoint_cache_bytes": s.worker.checkpoint_bytes,
                 "writer": srv.writer.is_some(),
                 "executing": crate::progress::json(), "history_version": s.ui_version,
             });
@@ -1684,9 +1787,8 @@ pub fn serve(o: Options) -> Result<()> {
             history: HashMap::new(),
             order: VecDeque::new(),
             number: 0,
-            free: false,
             last: Instant::now(),
-            worker: false,
+            worker: Worker::default(),
             ui,
             // from the clock, so an open editor sees a restart as a change
             ui_version: (now() * 1000.0) as u64,
@@ -1751,7 +1853,7 @@ pub fn serve(o: Options) -> Result<()> {
 /// editor's next poll starts a fresh process, which has none until it runs something.
 fn done_for_now(srv: &Server, after: Duration) -> bool {
     let s = srv.st.lock().unwrap();
-    let quiet = !s.worker
+    let quiet = s.worker.phase == Phase::Stopped
         && s.queue.is_empty()
         && s.writes.is_empty()
         && s.running.is_none()
@@ -1764,6 +1866,28 @@ fn done_for_now(srv: &Server, after: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_offload_requires_an_idle_cache_and_yields_to_full_release() {
+        let mut worker = Worker::default();
+        assert_eq!(worker.request_offload(false), None);
+        worker.phase = Phase::Active;
+        assert_eq!(worker.request_offload(false), None);
+        worker.checkpoint_bytes = 4096;
+        assert_eq!(worker.request_offload(true), None);
+        assert!(worker.release.is_none());
+        assert_eq!(worker.request_offload(false), Some(4096));
+        assert!(worker.keep_checkpoints(false));
+        assert!(!worker.keep_checkpoints(true));
+        assert_eq!(worker.request_offload(false), None);
+        worker.phase = Phase::Offloaded;
+        worker.release = None;
+        assert_eq!(worker.request_offload(false), Some(4096));
+        assert!(worker.release.is_none());
+        worker.release = Some(Release::All);
+        assert!(!worker.keep_checkpoints(false));
+        assert_eq!(worker.request_offload(false), None);
+    }
 
     fn headers<'a>(pairs: &'a [(&'static str, &'a str)]) -> impl Fn(&'static str) -> Option<String> + 'a {
         move |name| pairs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string())

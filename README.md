@@ -487,16 +487,39 @@ For per-request kernel timings start the server with
 
 For a series of seeds, use the same worker and keep the settings unchanged. The worker
 already retains the active UNet when it fits. Changing the checkpoint or model LoRAs
-discards its CUDA graphs. The optional checkpoint cache holds the original bytes so that
+discards its CUDA graphs. When the next sampler's model is known before prompt
+encoding, the worker can release the previous UNet before uploading CLIP.
+
+For independent renders, changing only the model strength on a `LoraLoader` can
+reuse both encoded prompts. This applies when all prompts use one direct LoRA
+chain with literal inputs. The checkpoint, adapters, CLIP strengths, texts and
+encoding order must still match. A different model strength still loads the
+corresponding UNet weights. Normal queued execution follows ComfyUI's loader
+and text encoder lifetimes.
+
+The optional checkpoint cache holds the original bytes so that
 returning to a file can skip disk reads and apply the current LoRAs. For example, a
 7000 MiB budget fits one 6.5 GiB checkpoint. Load the one you return to most often first.
-Parking a patched UNet uses additional RAM.
+Filling it takes time and host memory. Leave it off if you use one checkpoint or
+Linux already keeps your models in its file cache. Parking a patched UNet uses
+additional RAM.
 
-`POST /free` asks an idle worker to end its session. Wait for `loaded` to become false
-in `GET /rustyui/status` before measuring memory or queuing a fresh session. The idle
-timeout also releases the models, captured graphs and host checkpoint cache. The CUDA
-context can remain until the server exits. Linux may still have the files in its page
-cache, so a reload can be much quicker than reading the checkpoint from storage.
+To give the GPU back between renders, wait for the queue to empty and choose how
+much memory to release.
+
+* `POST /rustyui/offload` ends the GPU session and keeps the raw checkpoint cache
+  in system RAM until the usual `--idle` deadline. It returns HTTP 409 if the worker
+  is busy or has no cached checkpoint. Use `--checkpoint-cache-mib` at startup to
+  enable caching. The next render starts a fresh session, checks the cached files
+  for changes and uploads weights with the new graph's LoRAs. If its RAM budget
+  is smaller than the retained copies, it starts with an empty cache.
+* `POST /free` releases the GPU models, captured graphs and host checkpoint cache.
+  It also works after an offload. The idle timeout releases all three automatically.
+
+Both requests are asynchronous. Poll `GET /rustyui/status` and wait for `loaded`
+to become false before measuring VRAM or queuing the next render. For a full
+release, also wait for `checkpoint_cache_bytes` to reach zero. The CUDA context
+can remain until server exit. Linux may still have the files in its page cache.
 
 ### Other commands
 

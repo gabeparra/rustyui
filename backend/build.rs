@@ -111,9 +111,12 @@ fn main() {
     println!("cargo:rerun-if-changed=../third_party/torch-mem-eff");
     println!("cargo:rerun-if-changed=../third_party/cutlass");
     let obj = format!("{out}/mem_eff.o");
+    // Cargo isolates this object in OUT_DIR. Give nvcc a stable intermediate
+    // filename so a temporary process ID cannot change the linked build ID.
     let status = std::process::Command::new(format!("{cuda}/bin/nvcc"))
         .args([
             "-c",
+            "--objdir-as-tempdir",
             "-O3",
             "-std=c++17",
             "--expt-relaxed-constexpr",

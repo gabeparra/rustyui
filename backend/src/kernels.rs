@@ -386,7 +386,7 @@ pub fn add(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 pub(crate) fn residual_planes(skip: &Tensor, skip_bias: Option<&Tensor>, h: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
     let (batch, channels, height, width) = h.dims4()?;
     let hw = height * width;
-    let valid = |x: &Tensor| x.dtype() == DType::F16 && x.device().same_device(h.device()) && x.is_contiguous();
+    let valid = |x: &Tensor| x.dtype() == h.dtype() && x.device().same_device(h.device()) && x.is_contiguous();
     let channel_bias = |b: &Tensor| valid(b) && b.elem_count() == channels;
     let fallback = || {
         let biased = |x: &Tensor, b: Option<&Tensor>| match b {
@@ -398,6 +398,7 @@ pub(crate) fn residual_planes(skip: &Tensor, skip_bias: Option<&Tensor>, h: &Ten
     let Some(bias) = bias else { return fallback() };
     if !h.device().is_cuda()
         || skip.dims() != h.dims()
+        || !matches!(h.dtype(), DType::F16 | DType::BF16)
         || !valid(h)
         || !valid(skip)
         || !channel_bias(bias)
@@ -416,19 +417,29 @@ pub(crate) fn residual_planes(skip: &Tensor, skip_bias: Option<&Tensor>, h: &Ten
     let (bg, bl) = h.storage_and_layout();
     let (cg, cl) = bias.storage_and_layout();
     let (dg, dl) = skip_bias.unwrap_or(bias).storage_and_layout();
-    let a = on_gpu(&ag)?.as_cuda_slice::<half::f16>()?.slice(al.start_offset()..);
-    let b = on_gpu(&bg)?.as_cuda_slice::<half::f16>()?.slice(bl.start_offset()..);
-    let c = on_gpu(&cg)?.as_cuda_slice::<half::f16>()?.slice(cl.start_offset()..);
-    let d = on_gpu(&dg)?.as_cuda_slice::<half::f16>()?.slice(dl.start_offset()..);
-    let out = unsafe { dev.alloc::<half::f16>(h.elem_count())? };
     let cfg = LaunchConfig { grid_dim: (vec_grid(hw), (batch * channels) as u32, 1), block_dim: (VEC_BLOCK, 1, 1), shared_mem_bytes: 0 };
     let (width, count, projected) = (hw as i32, channels as i32, skip_bias.is_some() as i32);
-    let f = dev.get_or_load_custom_func("residual_planes_f16", "rustyui_ops", PTX)?;
-    let mut k = f.builder();
-    k.arg(&a).arg(&d).arg(&b).arg(&c).arg(&out).arg(&width).arg(&count).arg(&projected);
-    // One block row per plane. Each thread writes eight aligned halves.
-    unsafe { k.launch(cfg) }.w()?;
-    Ok(wrap(CudaStorage::wrap_cuda_slice(out, dev), h.shape()))
+    let f = dev.get_or_load_custom_func(&format!("residual_planes_{}", suffix(h.dtype())?), "rustyui_ops", PTX)?;
+    macro_rules! go {
+        ($ty:ty) => {{
+            let a = on_gpu(&ag)?.as_cuda_slice::<$ty>()?.slice(al.start_offset()..);
+            let b = on_gpu(&bg)?.as_cuda_slice::<$ty>()?.slice(bl.start_offset()..);
+            let c = on_gpu(&cg)?.as_cuda_slice::<$ty>()?.slice(cl.start_offset()..);
+            let d = on_gpu(&dg)?.as_cuda_slice::<$ty>()?.slice(dl.start_offset()..);
+            let out = unsafe { dev.alloc::<$ty>(h.elem_count())? };
+            let mut k = f.builder();
+            k.arg(&a).arg(&d).arg(&b).arg(&c).arg(&out).arg(&width).arg(&count).arg(&projected);
+            // One block row per plane. Each thread writes eight aligned halves.
+            unsafe { k.launch(cfg) }.w()?;
+            CudaStorage::wrap_cuda_slice(out, dev)
+        }};
+    }
+    let storage = match h.dtype() {
+        DType::F16 => go!(half::f16),
+        DType::BF16 => go!(half::bf16),
+        _ => unreachable!(),
+    };
+    Ok(wrap(storage, h.shape()))
 }
 
 /// whether e holds one value for each of x's channels, (1, C, 1, ..), or for each (n, channel), (N, C, 1, ..)
@@ -4350,22 +4361,25 @@ mod tests {
     #[ignore = "needs an idle CUDA device"]
     fn sdxl_cuda_residual_planes_matches_separate_adds() -> Result<()> {
         let dev = candle_core::Device::new_cuda(0)?;
-        let make = |n: usize, stride: usize| -> Result<Tensor> {
-            let data: Vec<_> = (0..n).map(|i| half::f16::from_f32(((i * stride) % 997) as f32 / 83.0 - 4.2)).collect();
-            Tensor::from_vec(data, n, &dev)
-        };
-        let bits =
-            |x: &Tensor| -> Result<Vec<u16>> { Ok(x.flatten_all()?.to_vec1::<half::f16>()?.into_iter().map(half::f16::to_bits).collect()) };
-        let (bias, sb) = (make(7, 13)?, make(7, 47)?);
-        for (height, width) in [(52, 76), (26, 38), (3, 5)] {
-            let shape = (2, 7, height, width);
-            let skip = make(14 * height * width, 3)?.reshape(shape)?;
-            let h = make(14 * height * width, 31)?.reshape(shape)?;
-            let rhs = add_planes(&h, &bias.reshape((1, 7, 1, 1))?, None)?;
-            let lhs = add_planes(&skip, &sb.reshape((1, 7, 1, 1))?, None)?;
-            for (skip_bias, reference) in [(None, &skip), (Some(&sb), &lhs)] {
-                let result = residual_planes(&skip, skip_bias, &h, Some(&bias))?;
-                assert_eq!(bits(&result)?, bits(&add(reference, &rhs)?)?);
+        for dt in [DType::F16, DType::BF16] {
+            let make = |n: usize, stride: usize| -> Result<Tensor> {
+                let data: Vec<_> = (0..n).map(|i| ((i * stride) % 997) as f32 / 83.0 - 4.2).collect();
+                Tensor::from_vec(data, n, &dev)?.to_dtype(dt)
+            };
+            let bits = |x: &Tensor| -> Result<Vec<u32>> {
+                Ok(x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?.into_iter().map(f32::to_bits).collect())
+            };
+            let (bias, sb) = (make(7, 13)?, make(7, 47)?);
+            for (height, width) in [(52, 76), (26, 38), (3, 5)] {
+                let shape = (2, 7, height, width);
+                let skip = make(14 * height * width, 3)?.reshape(shape)?;
+                let h = make(14 * height * width, 31)?.reshape(shape)?;
+                let rhs = add_planes(&h, &bias.reshape((1, 7, 1, 1))?, None)?;
+                let lhs = add_planes(&skip, &sb.reshape((1, 7, 1, 1))?, None)?;
+                for (skip_bias, reference) in [(None, &skip), (Some(&sb), &lhs)] {
+                    let result = residual_planes(&skip, skip_bias, &h, Some(&bias))?;
+                    assert_eq!(bits(&result)?, bits(&add(reference, &rhs)?)?);
+                }
             }
         }
         Ok(())

@@ -26,14 +26,14 @@ impl Res {
         let h = {
             let activated = self.norm2.forward_silu(&h)?;
             drop(h);
-            self.conv2.forward(&activated)?
+            self.conv2.without_bias(&activated)?
         };
-        let x = match &self.shortcut {
-            Some(c) if cl => c.forward_nhwc(x)?,
-            Some(c) => c.forward(x)?,
-            None => x.clone(),
+        let (x, bias) = match &self.shortcut {
+            Some(c) if cl => (c.forward_nhwc(x)?, None),
+            Some(c) => (c.without_bias(x)?, c.b.as_ref()),
+            None => (x.clone(), None),
         };
-        Ok(crate::kernels::add(&x, &h)?)
+        Ok(crate::kernels::residual_planes(&x, bias, &h, self.conv2.b.as_ref())?)
     }
 }
 

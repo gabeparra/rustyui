@@ -92,6 +92,59 @@ fn source(v: &Value) -> Option<String> {
     Some(link[0].as_str().map(str::to_owned).unwrap_or_else(|| link[0].to_string()))
 }
 
+/// Two independent requests can share their ordered conditioning when
+/// only the UNet strengths of a literal, single-chain LoRA stack changed.
+/// Reject branches, hooks, linked values and unknown nodes. Their text
+/// continues to use full graph signatures.
+pub(crate) fn conditioning_key(graph: &Graph, ids: &[String]) -> Option<Vec<Value>> {
+    let clip = graph.get(ids.first()?)?.get("inputs")?.get("clip")?;
+    let mut key = Vec::new();
+    for id in ids {
+        let node = graph.get(id)?;
+        let inputs = node["inputs"].as_object()?;
+        if inputs.get("clip")? != clip || inputs.iter().any(|(k, v)| k != "clip" && (v.is_array() || v.is_object())) {
+            return None;
+        }
+        key.push(node.clone());
+    }
+    let mut link = clip;
+    for _ in 0..graph.len() {
+        let edge = link.as_array()?;
+        if edge.len() != 2 || edge[1].as_u64() != Some(1) {
+            return None;
+        }
+        let node = graph.get(edge[0].as_str()?)?;
+        let inp = &node["inputs"];
+        match node["class_type"].as_str()? {
+            "CheckpointLoaderSimple" => {
+                key.push(Value::from(inp["ckpt_name"].as_str()?));
+                return Some(key);
+            }
+            "LoraLoader" => {
+                let model = inp["strength_model"].as_f64()?;
+                let strength = inp["strength_clip"].as_f64()?;
+                link = &inp["clip"];
+                if source(&inp["model"])? != link.get(0)?.as_str()? {
+                    return None;
+                }
+                key.push(serde_json::json!([inp["lora_name"].as_str()?, strength, model == 0.0 && strength == 0.0]));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Only the next scheduled sampler can justify evicting an old UNet
+/// early. A cached sampler or another output must not drive that choice.
+pub(crate) fn next_sampler_model(graph: &Graph, order: &[String]) -> Option<String> {
+    let sampler = order.iter().find_map(|id| {
+        let node = graph.get(id)?;
+        matches!(node["class_type"].as_str(), Some("KSampler" | "KSamplerAdvanced")).then_some(node)
+    })?;
+    source(&sampler["inputs"]["model"])
+}
+
 pub fn is_text(class: &Value) -> bool {
     matches!(class.as_str(), Some("CLIPTextEncode" | "CLIPTextEncodeSDXL"))
 }
@@ -163,6 +216,52 @@ pub fn last_uses(graph: &Graph, order: &[String]) -> HashMap<String, Vec<String>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn conditioning_identity_tracks_order_and_every_text_weight() {
+        let mut g = json!({
+           "1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"base"}},
+           "2":{"class_type":"LoraLoader","inputs":{"model":["1",0],"clip":["1",1],"lora_name":"style","strength_model":1.0,"strength_clip":0.6}},
+           "3":{"class_type":"CLIPTextEncode","inputs":{"clip":["2",1],"text":"snow"}},
+           "4":{"class_type":"CLIPTextEncode","inputs":{"clip":["2",1],"text":"rain"}}
+        });
+        let key = |v: &Value| conditioning_key(v.as_object().unwrap(), &["4".into(), "3".into()]);
+        let first = key(&g);
+        assert!(first.is_some());
+        g["2"]["inputs"]["strength_model"] = json!(0.25);
+        assert_eq!(first, key(&g));
+        assert_ne!(first, conditioning_key(g.as_object().unwrap(), &["3".into(), "4".into()]));
+        for (id, k, value) in [
+            ("2", "strength_clip", json!(0.1)),
+            ("2", "lora_name", json!("other")),
+            ("1", "ckpt_name", json!("other")),
+            ("3", "text", json!("sun")),
+        ] {
+            let mut other = g.clone();
+            other[id]["inputs"][k] = value;
+            assert_ne!(first, key(&other));
+        }
+        g["2"]["inputs"]["strength_model"] = json!(["5", 0]);
+        assert!(key(&g).is_none());
+        g["2"]["inputs"]["strength_model"] = json!(0.25);
+        g["3"]["inputs"]["clip"] = json!(["1", 1]);
+        assert!(key(&g).is_none());
+    }
+
+    #[test]
+    fn retire_weights_only_for_the_next_scheduled_sampler() {
+        let graph = json!({
+            "1": {"class_type":"KSampler","inputs":{"model":["base",0]}},
+            "2": {"class_type":"KSamplerAdvanced","inputs":{"model":[8,0]}},
+            "3": {"class_type":"CLIPTextEncode"},
+            "4": {"class_type":"KSampler","inputs":{"model":["wrapper",1]}}
+        });
+        let g = graph.as_object().unwrap();
+        assert_eq!(next_sampler_model(g, &["3".into(), "2".into(), "1".into()]).as_deref(), Some("8"));
+        assert_eq!(next_sampler_model(g, &["1".into()]).as_deref(), Some("base"));
+        assert!(next_sampler_model(g, &["3".into()]).is_none());
+        assert!(next_sampler_model(g, &["4".into(), "1".into()]).is_none());
+    }
 
     #[test]
     fn only_graph_replay_can_change_in_a_warm_session() {

@@ -16,6 +16,7 @@ use crate::{image, rng};
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -50,6 +51,9 @@ const SDXL_SCALE: f64 = 0.13025;
 struct Stack {
     ckpt: PathBuf,
     loras: Vec<(PathBuf, f64)>,
+    /// The first encode uses freshly patched weights. Only clones of this
+    /// loader output share the subsequent half-rounded weights.
+    clip_settled: Rc<Cell<bool>>,
     /// a CLIP's apply_hooks_to_conds (SetClipHooks): every prompt it encodes carries these hooks
     cond_hooks: Option<Rc<HookGroup>>,
     /// a CLIP SetClipHooks gave hooks to, which encodes with the shared text encoders (Engine::encode)
@@ -62,7 +66,28 @@ struct Stack {
 
 impl Stack {
     fn new(ckpt: PathBuf) -> Self {
-        Stack { ckpt, loras: vec![], cond_hooks: None, text_hooked: false, differential: None, couple: None }
+        Stack {
+            ckpt,
+            loras: vec![],
+            clip_settled: Default::default(),
+            cond_hooks: None,
+            text_hooked: false,
+            differential: None,
+            couple: None,
+        }
+    }
+
+    fn with_clip_lora(&self, path: PathBuf, model_strength: f64, clip_strength: f64) -> Self {
+        let mut clip = self.clone();
+        // ComfyUI creates a new CLIP patcher even when only the model
+        // strength changed. Two zero strengths pass the input through.
+        if model_strength != 0.0 || clip_strength != 0.0 {
+            clip.clip_settled = Default::default();
+        }
+        if clip_strength != 0.0 {
+            clip.loras.push((path, clip_strength));
+        }
+        clip
     }
 }
 
@@ -161,11 +186,16 @@ enum Val {
     Nothing,
 }
 
+struct TextGroup {
+    signatures: Vec<u64>,
+    conditioning: Option<Vec<Value>>,
+}
+
 pub struct Engine {
     sdxl: sdxl::Options,
     final_upscale: Option<String>,
     // Cold execution order matters. Only the first encode gets unrounded adapter weights.
-    previous_text: Option<Vec<u64>>,
+    previous_text: Option<TextGroup>,
     pub dev: Device,
     models: PathBuf,
     out_dir: PathBuf,
@@ -195,16 +225,13 @@ pub struct Engine {
     /// so prompts that only add guides or a frame rate share it), the context
     ltx_context: Vec<(PathBuf, candle_core::TensorId, Tensor)>,
     files: HashMap<PathBuf, Rc<File>>,
-    clip: Option<(String, SdxlClip)>,
+    clip: Option<(Rc<Cell<bool>>, SdxlClip)>,
     /// the checkpoints whose model a sampler has loaded since the engine started: ComfyUI keeps
     /// such a model's sigma table on the card, and a scheduler there computes on it
     sigmas_on_card: std::collections::HashSet<PathBuf>,
     /// per checkpoint, the CLIP (its LoRAs) whose unhooked encode last ran its text encoders,
     /// which a hooked CLIP encodes with (Engine::encode)
     clip_prepared: HashMap<PathBuf, Stack>,
-    /// the CLIPs (by their key) that have encoded since the engine started: ComfyUI keeps their
-    /// encoders loaded with the LoRA patches settled, so a reload starts settled
-    clip_settled: std::collections::HashSet<String>,
     unet: Option<LoadedUnet>,
     // One exact SDXL stack, folded once on CUDA. Host storage belongs to the same session as the model files.
     parked_unet: Option<(String, model::ParkedUnet)>,
@@ -352,7 +379,6 @@ impl Engine {
             files: HashMap::new(),
             clip: None,
             clip_prepared: HashMap::new(),
-            clip_settled: std::collections::HashSet::new(),
             sigmas_on_card: std::collections::HashSet::new(),
 
             unet: None,
@@ -451,14 +477,39 @@ impl Engine {
         Ok(true)
     }
 
+    pub(crate) fn checkpoint_bytes(&self) -> usize {
+        if self.sdxl.checkpoint_cache_mib == 0 {
+            return 0;
+        }
+        self.files.values().map(|f| f.cached_bytes()).sum()
+    }
+
+    /// Transfer only raw, unpatched checkpoint files out of this GPU session.
+    pub(crate) fn take_checkpoints(&mut self) -> Vec<File> {
+        self.files.extract_if(|_, f| f.cached_bytes() != 0).filter_map(|(_, f)| Rc::try_unwrap(f).ok()).collect()
+    }
+
+    pub(crate) fn resume_checkpoints(&mut self, files: Vec<File>) {
+        let limit = (self.sdxl.checkpoint_cache_mib as usize).saturating_mul(1 << 20);
+        // If the next request lowered the limit, let its own load order
+        // decide which files to keep, independent of HashMap iteration.
+        if files.iter().map(File::cached_bytes).sum::<usize>() > limit {
+            return;
+        }
+        for mut file in files {
+            if file.resume_cached(limit) {
+                self.files.insert(file.path.clone(), Rc::new(file));
+            }
+        }
+    }
+
     fn file(&mut self, path: &Path) -> Result<Rc<File>> {
         if let Some(f) = self.files.get(path) {
             return Ok(f.clone());
         }
         let f = if self.sdxl.checkpoint_cache_mib > 0 && path.starts_with(self.models.join("checkpoints")) {
             let limit = (self.sdxl.checkpoint_cache_mib as usize).saturating_mul(1 << 20);
-            let used = self.files.values().map(|f| f.cached_bytes()).sum();
-            File::open_checkpoint(path, &self.dev, limit.saturating_sub(used))?
+            File::open_checkpoint(path, &self.dev, limit.saturating_sub(self.checkpoint_bytes()))?
         } else {
             File::open(path)?
         };
@@ -788,11 +839,7 @@ impl Engine {
                 } else if class == "LoraLoader" {
                     let sc = self.float_arg(inp, "strength_clip")?;
                     let Val::Clip(c, layer) = self.input(inp, "clip")? else { bail!("LoraLoader: clip input is not a clip") };
-                    let mut c2 = (*c).clone();
-                    if sc != 0.0 {
-                        c2.loras.push((path, sc));
-                    }
-                    out.push(Val::Clip(Rc::new(c2), layer));
+                    out.push(Val::Clip(Rc::new(c.with_clip_lora(path, sm, sc)), layer));
                 }
                 out
             }
@@ -1089,8 +1136,7 @@ impl Engine {
             c.clone()
         };
         let c = &c;
-        let key = stack_key(c, "clip");
-        if self.clip.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
+        if self.clip.as_ref().is_none_or(|(key, _)| !Rc::ptr_eq(key, &c.clip_settled)) {
             self.clip = None;
             self.make_room(CLIP_NEED, Keep::Nothing)?;
             let t = Instant::now();
@@ -1128,7 +1174,7 @@ impl Engine {
             // where rustyui let them go for the UNet or the VAE (a TiledAttentionCouple at the
             // hires size encodes again after the first sampler)
             let mut clip = clip;
-            if self.clip_settled.contains(&key) {
+            if c.clip_settled.get() {
                 clip.settle_now()?;
             }
             for (p, _) in &c.loras {
@@ -1138,7 +1184,7 @@ impl Engine {
                     eprintln!("[engine] {}: {} text encoder LoRA modules matched no weight (first: {})", p.display(), te.len(), te[0]);
                 }
             }
-            self.clip = Some((key.clone(), clip));
+            self.clip = Some((c.clip_settled.clone(), clip));
         }
         let t = Instant::now();
         let clip = &mut self.clip.as_mut().unwrap().1;
@@ -1146,7 +1192,7 @@ impl Engine {
             None => clip.encode(text, layer, &mut self.embs, &self.dev)?,
             Some(l) => clip.encode_pair(text, l, layer, &mut self.embs, &self.dev)?,
         };
-        self.clip_settled.insert(key);
+        c.clip_settled.set(true);
         self.timings.push(("encode prompt".into(), t.elapsed().as_secs_f64()));
         Ok(cond)
     }
@@ -1635,6 +1681,24 @@ impl Engine {
                 d
             }
         })
+    }
+
+    /// A changed checkpoint or model LoRA stack replaces the old UNet in
+    /// load_unet. Release it as soon as the loader produces its replacement
+    /// key, before CLIP uploads another pair of encoders next to it.
+    fn retire_replaced_unet(&mut self, stack: &Stack) -> Result<()> {
+        if self.unet.is_none() && self.parked_unet.is_none() {
+            return Ok(());
+        }
+        let key = stack_key(stack, "unet");
+        if self.parked_unet.as_ref().is_some_and(|(k, _)| *k != key) {
+            self.parked_unet = None;
+        }
+        if self.unet.as_ref().is_some_and(|u| u.key != key && u.key != stack_key(stack, "unet-classic")) {
+            self.unet = None;
+            self.dev.synchronize()?;
+        }
+        Ok(())
     }
 
     /// This model stack's UNet on the card: DynamicVRAM's fold of its LoRAs, or with `classic` the
@@ -2515,9 +2579,16 @@ impl Engine {
         } else {
             HashMap::new()
         };
+        let next_model = sdxl::next_sampler_model(&self.graph, &order);
         for id in order {
             let before = self.saved.len();
-            self.eval(&id)?;
+            let values = self.eval(&id)?;
+            if next_model.as_ref() == Some(&id) {
+                if let Some(Val::Model(stack)) = values.first() {
+                    self.retire_replaced_unet(stack)?;
+                }
+            }
+            drop(values);
             if let Some(done) = retire.remove(&id) {
                 for from in done {
                     if let Some(sig) = self.sigs.get(&from) {
@@ -2547,23 +2618,25 @@ impl Engine {
 
     /// Reproduce the first sampler's CPU schedule, leaving later passes on CUDA. Never reuse a
     /// latent that would skip this transition. Reuse text only as a complete, ordered group.
-    fn prepare_independent(&mut self, outputs: &[String]) -> Result<Vec<u64>> {
+    fn prepare_independent(&mut self, outputs: &[String]) -> Result<TextGroup> {
         self.sigmas_on_card.clear();
         let previous = self.previous_text.take();
-        let mut cache = std::mem::take(&mut self.cache);
-        let mut text = vec![];
-        for id in self.comfy_order(outputs)? {
-            if sdxl::is_text(&self.graph[&id]["class_type"]) {
-                text.push(self.signature(&id, 0)?);
+        let cache = std::mem::take(&mut self.cache);
+        let ids: Vec<_> = self.comfy_order(outputs)?.into_iter().filter(|id| sdxl::is_text(&self.graph[id]["class_type"])).collect();
+        let signatures = ids.iter().map(|id| self.signature(id, 0)).collect::<Result<_>>()?;
+        let text = TextGroup { signatures, conditioning: sdxl::conditioning_key(&self.graph, &ids) };
+        if let Some(old) = previous.filter(|old| {
+            let same = old.signatures == text.signatures || (text.conditioning.is_some() && old.conditioning == text.conditioning);
+            same && old.signatures.len() == text.signatures.len() && old.signatures.iter().all(|s| cache.contains_key(s))
+        }) {
+            // Use the new graph's signatures so the sampler still sees the
+            // updated model stack. Never reuse an old latent or one prompt alone.
+            for (src, dst) in old.signatures.iter().zip(&text.signatures) {
+                self.cache.insert(*dst, cache[src].clone());
             }
-        }
-        if previous.as_ref() == Some(&text) && text.iter().all(|s| cache.contains_key(s)) {
-            cache.retain(|sig, _| text.contains(sig));
-            self.cache = cache;
         } else {
             self.clip = None;
             self.clip_prepared.clear();
-            self.clip_settled.clear();
         }
         Ok(text)
     }
@@ -2614,6 +2687,8 @@ impl Drop for Engine {
         self.cache.clear();
         self.ltx_context.clear();
         self.dump = None;
+        let mut files: Vec<File> = self.files.drain().filter_map(|(_, f)| Rc::try_unwrap(f).ok()).collect();
+        let cleanup = File::release_caches(&mut files);
         let dropped = t.elapsed().as_secs_f64();
         let synced = self.dev.synchronize();
         // the LTX DiT's page-locked host copy goes with the engine (the server's idle release and /free)
@@ -2625,15 +2700,36 @@ impl Drop for Engine {
             (t.elapsed().as_secs_f64() - dropped) * 1e3,
             synced.err().map(|e| format!(" (synchronize: {e})")).unwrap_or_default()
         );
-        let mut files: Vec<File> = self.files.drain().filter_map(|(_, f)| Rc::try_unwrap(f).ok()).collect();
-        // Reclaim the session's RAM budget before the next worker can
-        // allocate another checkpoint. File mappings can still go later.
-        for f in &mut files {
-            f.drop_cache();
+        // Reclaim the configured RAM budget before the next session
+        // can allocate a new checkpoint. Only file mappings may linger.
+        if let Some(cleanup) = cleanup {
+            let _ = cleanup.join();
         }
         if !files.is_empty() {
             // (a file something else still holds, none should, stays with that owner)
             let _ = std::thread::Builder::new().name("unmap".into()).spawn(move || drop(files));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_rounding_belongs_to_the_cached_loader_output() {
+        let base = Stack::new("base".into());
+        let first = base.with_clip_lora("a".into(), 1.0, 0.5);
+        let cached = first.clone();
+        first.clip_settled.set(true);
+        assert!(cached.clip_settled.get());
+        assert!(!base.clip_settled.get());
+
+        let changed = base.with_clip_lora("a".into(), 0.25, 0.5);
+        assert_eq!(changed.loras, first.loras);
+        assert!(!changed.clip_settled.get());
+        assert!(!first.with_clip_lora("b".into(), 1.0, 0.0).clip_settled.get());
+        assert!(first.with_clip_lora("b".into(), 0.0, 0.0).clip_settled.get());
+        assert!(cached.clip_settled.get());
     }
 }

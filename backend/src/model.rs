@@ -24,7 +24,38 @@ pub struct File {
     direct: Option<(std::fs::File, HashMap<String, (u64, u64)>)>,
     /// Optional raw bytes private to this engine. All LoRA folding still
     /// happens after upload, using the current graph's stack.
-    cached: Option<memmap2::Mmap>,
+    cached: Option<CachedCheckpoint>,
+}
+
+struct CachedCheckpoint {
+    data: memmap2::Mmap,
+    source: std::fs::Metadata,
+}
+
+impl CachedCheckpoint {
+    /// A new GPU session must not reuse an old file handle after the
+    /// checkpoint was replaced, changed or removed while offloaded.
+    fn current(&self, path: &Path, limit: usize) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let old = &self.source;
+        self.data.len() <= limit
+            && path.metadata().is_ok_and(|m| {
+                m.dev() == old.dev()
+                    && m.ino() == old.ino()
+                    && m.len() == old.len()
+                    && m.mtime() == old.mtime()
+                    && m.mtime_nsec() == old.mtime_nsec()
+                    && m.ctime() == old.ctime()
+                    && m.ctime_nsec() == old.ctime_nsec()
+            })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CachedCheckpoint {
+    fn drop(&mut self) {
+        discard_checkpoint(&mut self.data);
+    }
 }
 
 /// RUSTYUI_MMAP_LOAD=1: weights go to the card from the memory-mapped file as before (the driver
@@ -69,27 +100,65 @@ fn cut_rows(offset: u64, len: usize, shape: &mut [usize], start: usize, n: usize
     Ok((offset + (start * row) as u64, n * row))
 }
 
-/// Read in file order while the render thread initializes its CUDA modules.
-/// Check for cancellation between reads, before exposing any of the bytes.
+/// Each reader handles a disjoint contiguous range of the raw checkpoint
+/// while the render thread initializes CUDA. Check for cancellation between
+/// reads and join every writer before exposing any bytes to the GPU.
 fn read_checkpoint(file: &std::fs::File, dst: &mut [u8], prepare: impl FnOnce(), check: fn() -> Result<()>) -> Result<()> {
     use std::os::unix::fs::FileExt;
     const CHUNK: usize = 8 << 20;
+    const READERS: usize = 4;
+    let part = dst.len().div_ceil(READERS).max(1).next_multiple_of(CHUNK);
     std::thread::scope(|scope| {
-        let reader = std::thread::Builder::new().name("checkpoint".into()).spawn_scoped(scope, || -> Result<()> {
-            for (i, block) in dst.chunks_mut(CHUNK).enumerate() {
-                check()?;
-                file.read_exact_at(block, (i * CHUNK) as u64)?;
-            }
-            Ok(())
-        })?;
+        let mut readers = Vec::with_capacity(READERS);
+        for (i, range) in dst.chunks_mut(part).enumerate() {
+            readers.push(std::thread::Builder::new().name(format!("checkpoint-{i}")).spawn_scoped(scope, move || -> Result<()> {
+                for (j, block) in range.chunks_mut(CHUNK).enumerate() {
+                    check()?;
+                    file.read_exact_at(block, (i * part + j * CHUNK) as u64)?;
+                }
+                Ok(())
+            })?);
+        }
         prepare();
-        reader.join().map_err(|_| std::io::Error::other("checkpoint read thread failed"))?
+        for reader in readers {
+            reader.join().map_err(|_| std::io::Error::other("checkpoint read thread failed"))??;
+        }
+        Ok(())
     })
 }
 
 fn fits_checkpoint_cache(bytes: usize, remaining: usize, available: usize) -> bool {
     const SPARE: usize = 16 << 30;
     bytes != 0 && bytes <= remaining && bytes <= available.saturating_sub(SPARE)
+}
+
+#[cfg(target_os = "linux")]
+fn discard_checkpoint(data: &mut memmap2::Mmap) {
+    // Tearing down several GiB of anonymous pages can take longer than
+    // releasing the model on CUDA. Split the work at huge-page boundaries.
+    const WORKERS: usize = 4;
+    const ALIGN: usize = 2 << 20;
+    let size = data.len();
+    let stride = size / WORKERS / ALIGN * ALIGN;
+    if stride < 64 << 20 {
+        return;
+    }
+    let discard = |i| {
+        let offset = i * stride;
+        let len = if i + 1 == WORKERS { size - offset } else { stride };
+        // SAFETY: this is an exclusively owned anonymous copy. All CPU
+        // reads into pinned staging buffers have finished. CUDA never
+        // receives a pointer into the private mapping itself.
+        // The workers discard disjoint ranges and join before unmapping.
+        let _ = unsafe { data.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, offset, len) };
+    };
+    std::thread::scope(|scope| {
+        for i in 1..WORKERS {
+            // Regular unmapping below handles any spawn or advice failure.
+            let _ = std::thread::Builder::new().name("release checkpoint".into()).spawn_scoped(scope, move || discard(i));
+        }
+        discard(0);
+    });
 }
 
 impl File {
@@ -123,7 +192,12 @@ impl File {
     }
 
     pub(crate) fn cached_bytes(&self) -> usize {
-        self.cached.as_ref().map_or(0, |p| p.len())
+        self.cached.as_ref().map_or(0, |p| p.data.len())
+    }
+
+    pub(crate) fn resume_cached(&mut self, remaining: usize) -> bool {
+        self.used.get_mut().clear();
+        self.cached.as_ref().is_some_and(|c| c.current(&self.path, remaining))
     }
 
     /// Hold the raw file, before any dtype conversions or LoRA patches.
@@ -133,7 +207,8 @@ impl File {
         if remaining == 0 || mmap_load() || !self.has("model.diffusion_model.input_blocks.0.0.weight") {
             return Ok(());
         }
-        let bytes = usize::try_from(file.metadata()?.len())?;
+        let source = file.metadata()?;
+        let bytes = usize::try_from(source.len())?;
         if !fits_checkpoint_cache(bytes, remaining, crate::ltx::mem_available()) {
             return Ok(());
         }
@@ -149,13 +224,22 @@ impl File {
             },
             crate::progress::check,
         )?;
-        self.cached = Some(data.make_read_only()?);
+        self.cached = Some(CachedCheckpoint { data: data.make_read_only()?, source });
         eprintln!("[engine] cached {} MiB of checkpoint in {:.3}s", bytes >> 20, start.elapsed().as_secs_f64());
         Ok(())
     }
 
-    pub(crate) fn drop_cache(&mut self) {
-        self.cached = None;
+    /// The anonymous copies are pageable. File::upload reads them into
+    /// separate pinned staging buffers before submitting DMA, so the CPU
+    /// can release them while CUDA drains the stream. Keep all mappings
+    /// of model files and the staging buffers themselves alive until sync.
+    pub(crate) fn release_caches(files: &mut [Self]) -> Option<std::thread::JoinHandle<()>> {
+        let copies: Vec<_> = files.iter_mut().filter_map(|f| f.cached.take()).collect();
+        if copies.is_empty() {
+            return None;
+        }
+        // On spawn failure the closure and its mappings drop here.
+        std::thread::Builder::new().name("checkpoint cleanup".into()).spawn(move || drop(copies)).ok()
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -207,8 +291,9 @@ impl File {
             (offset, len) = cut_rows(offset, len, &mut shape, start, n).with_context(|| format!("{}: {name}", self.path.display()))?;
         }
         let src = match &self.cached {
-            Some(data) => {
-                let part = data.get(usize::try_from(offset)?..).and_then(|b| b.get(..len)).context("tensor outside cached checkpoint")?;
+            Some(cache) => {
+                let part =
+                    cache.data.get(usize::try_from(offset)?..).and_then(|b| b.get(..len)).context("tensor outside cached checkpoint")?;
                 crate::kernels::UploadSrc::Bytes(part)
             }
             None => crate::kernels::UploadSrc::File { file: f, offset, len },
@@ -755,6 +840,32 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     #[test]
+    fn offloaded_checkpoint_requires_same_file_and_room_in_next_session() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("rustyui-offload-{}", std::process::id()));
+        let create = || std::fs::File::options().write(true).create_new(true).open(&path);
+        let original = create()?;
+        original.set_len(32)?;
+        let snapshot = || -> Result<CachedCheckpoint> {
+            Ok(CachedCheckpoint { data: memmap2::MmapMut::map_anon(32)?.make_read_only()?, source: original.metadata()? })
+        };
+        let before = snapshot()?;
+        assert!(before.current(&path, 32));
+        assert!(!before.current(&path, 31));
+        original.set_len(64)?;
+        assert!(!before.current(&path, 64));
+        original.set_len(32)?;
+        let after = snapshot()?;
+        std::fs::remove_file(&path)?;
+        assert!(!after.current(&path, 32));
+        let replacement = create()?;
+        replacement.set_len(32)?;
+        let same = after.current(&path, 32);
+        std::fs::remove_file(path)?;
+        assert!(!same);
+        Ok(())
+    }
+
+    #[test]
     fn checkpoint_cache_obeys_both_limits() {
         let spare = 16usize << 30;
         let size = 6400usize << 20;
@@ -764,6 +875,23 @@ mod tests {
         assert!(!fits_checkpoint_cache(size, 0, usize::MAX));
         assert!(!fits_checkpoint_cache(usize::MAX, usize::MAX, usize::MAX));
         assert!(!fits_checkpoint_cache(0, 0, 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discard_reaches_partial_last_page_of_checkpoint_copy() -> Result<()> {
+        // Reserve a sparse mapping and touch only the boundary pages.
+        let stride = 64 << 20;
+        let size = 4 * stride + 23;
+        let marks = [0, stride - 1, stride, 2 * stride, 3 * stride, size - 1];
+        let mut bytes = memmap2::MmapMut::map_anon(size)?;
+        for offset in marks {
+            bytes[offset] = 1;
+        }
+        let mut data = bytes.make_read_only()?;
+        discard_checkpoint(&mut data);
+        assert!(marks.into_iter().all(|i| data[i] == 0));
+        Ok(())
     }
 
     #[test]
@@ -776,6 +904,27 @@ mod tests {
         assert_eq!(got.dtype(), DType::F16);
         assert_eq!(got.dims(), &[3, 2]);
         assert_eq!(got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?, [1., 2., 5., 6., 9., 10.]);
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_readers_preserve_boundaries_and_partial_tail() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let path = std::env::temp_dir().join(format!("rustyui-ranges-{}", std::process::id()));
+        let f = std::fs::File::options().read(true).write(true).create_new(true).open(&path)?;
+        std::fs::remove_file(path)?;
+        let chunk = 8 << 20;
+        let mut bytes = vec![0u8; 3 * chunk + 33];
+        f.set_len(bytes.len() as u64)?;
+        for i in 1..=3 {
+            f.write_all_at(&[i as u8, 9], (i * chunk - 1) as u64)?;
+        }
+        f.write_all_at(&[7], (bytes.len() - 1) as u64)?;
+        read_checkpoint(&f, &mut bytes, || (), || Ok(()))?;
+        for i in 1..=3 {
+            assert_eq!(bytes[i * chunk - 1..=i * chunk], [i as u8, 9]);
+        }
+        assert_eq!(bytes.last(), Some(&7));
         Ok(())
     }
 

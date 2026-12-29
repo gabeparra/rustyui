@@ -1771,23 +1771,32 @@ template <typename T> __device__ void add_same(const T *a, const T *b, T *y, lon
 
 // Finish both branches of an SDXL residual block in one pass. The half
 // additions retain both bias rounding points before the final addition.
-extern "C" __global__ void residual_planes_f16(const __half *skip, const __half *sb, const __half *h,
-                                              const __half *hb, __half *out, int width, int channels, int projected) {
+template<typename T, typename Pair>
+__device__ void residual_planes(const T *skip, const T *sb, const T *h, const T *hb, T *out, int width, int channels, int projected) {
     const int col = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
     if (col >= width) return;
     const int c = blockIdx.y % channels;
     const long i = (long)blockIdx.y * width + col;
-    const __half2 bias = __half2half2(hb[c]);
-    const __half2 skip_bias = __half2half2(sb[c]);
-    const auto a = vload(reinterpret_cast<const __half2 *>(skip + i));
-    const auto b = vload(reinterpret_cast<const __half2 *>(h + i));
-    Vec4<__half2> result;
+    const Pair bias(hb[c], hb[c]);
+    const Pair skip_bias(sb[c], sb[c]);
+    const auto a = vload(reinterpret_cast<const Pair *>(skip + i));
+    const auto b = vload(reinterpret_cast<const Pair *>(h + i));
+    Vec4<Pair> result;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const __half2 lhs = projected ? __hadd2(a.v[j], skip_bias) : a.v[j];
+        const Pair lhs = projected ? __hadd2(a.v[j], skip_bias) : a.v[j];
         result.v[j] = __hadd2(lhs, __hadd2(b.v[j], bias));
     }
-    vstore(reinterpret_cast<__half2 *>(out + i), result);
+    vstore(reinterpret_cast<Pair *>(out + i), result);
+}
+
+extern "C" __global__ void residual_planes_f16(const __half *skip, const __half *sb, const __half *h,
+                                              const __half *hb, __half *out, int width, int channels, int projected) {
+    residual_planes<__half, __half2>(skip, sb, h, hb, out, width, channels, projected);
+}
+extern "C" __global__ void residual_planes_bf16(const __nv_bfloat16 *skip, const __nv_bfloat16 *sb, const __nv_bfloat16 *h,
+                                               const __nv_bfloat16 *hb, __nv_bfloat16 *out, int width, int channels, int projected) {
+    residual_planes<__nv_bfloat16, __nv_bfloat162>(skip, sb, h, hb, out, width, channels, projected);
 }
 
 // x (planes, hw) + e, one value of e for each plane (e holds ec values, plane p takes e[p % ec]: a

@@ -140,7 +140,14 @@ const MAX_GRID_Y: usize = 65535;
 /// 32 channels and 128 positions. The final tile can end at any four
 /// positions. Every vector on the planes side must start aligned.
 fn token_tile(dt: DType, batch: usize, channels: usize, hw: usize, offset: usize) -> Option<LaunchConfig> {
-    (dt == DType::F16
+    if dt != DType::F16 {
+        return None;
+    }
+    half_tile(dt, batch, channels, hw, offset)
+}
+
+fn half_tile(dt: DType, batch: usize, channels: usize, hw: usize, offset: usize) -> Option<LaunchConfig> {
+    (matches!(dt, DType::F16 | DType::BF16)
         && batch != 0
         && channels != 0
         && batch.saturating_mul(channels) <= MAX_GRID_Y
@@ -362,8 +369,15 @@ pub fn group_norm(x: &Tensor, gamma: &Tensor, beta: &Tensor, groups: usize, eps:
 }
 
 pub(crate) fn group_norm_tokens(x: &Tensor, gamma: &Tensor, beta: &Tensor, groups: usize, eps: f64, silu: bool) -> Result<Option<Tensor>> {
+    if x.dtype() != DType::F16 {
+        return Ok(None);
+    }
+    norm_to_tokens(x, gamma, beta, groups, eps, silu)
+}
+
+pub(crate) fn norm_to_tokens(x: &Tensor, gamma: &Tensor, beta: &Tensor, groups: usize, eps: f64, silu: bool) -> Result<Option<Tensor>> {
     let (batch, c, h, w) = x.dims4()?;
-    let Some(tile) = token_tile(x.dtype(), batch, c, h * w, x.layout().start_offset()) else {
+    let Some(tile) = half_tile(x.dtype(), batch, c, h * w, x.layout().start_offset()) else {
         return Ok(None);
     };
     if groups == 0
@@ -641,13 +655,40 @@ pub fn planes_to_tokens(x: &Tensor) -> Result<Tensor> {
 /// x (B, C, H, W) twice as large each way, every value to a 2x2 square: x.upsample_nearest2d(2 * h, 2 * w)
 pub fn upsample2x(x: &Tensor) -> Result<Tensor> {
     let (b, c, h, w) = x.dims4()?;
-    if !passes_dtype(x) || b * c > MAX_GRID_Y || h * w == 0 || 4 * h * w > i32::MAX as usize {
+    if !passes_dtype(x)
+        || b == 0
+        || c == 0
+        || b.saturating_mul(c) > MAX_GRID_Y
+        || h == 0
+        || w == 0
+        || h.saturating_mul(w) > i32::MAX as usize / 4
+    {
         return x.upsample_nearest2d(2 * h, 2 * w);
     }
+    upsample2x_rows(&x.contiguous()?, 0, h)
+}
+
+/// Expand rows first..end from each plane into a compact output. A
+/// row view across channels would otherwise need a contiguous copy.
+pub(crate) fn upsample2x_rows(x: &Tensor, first: usize, end: usize) -> Result<Tensor> {
+    let (b, c, height, w) = x.dims4()?;
+    if !passes_dtype(x)
+        || !x.is_contiguous()
+        || first >= end
+        || end > height
+        || w == 0
+        || b == 0
+        || c == 0
+        || b.saturating_mul(c) > MAX_GRID_Y
+        || height.saturating_mul(w) > i32::MAX as usize / 4
+    {
+        candle_core::bail!("invalid rows {first}..{end} for {:?}", x.dims())
+    }
+    let h = end - first;
+    let plane = (height * w) as i32;
     let dev = cuda_dev(x)?;
-    let xc = x.contiguous()?;
-    let n = 4 * x.elem_count();
-    let (xg, xl) = xc.storage_and_layout();
+    let n = 4 * b * c * h * w;
+    let (xg, xl) = x.storage_and_layout();
     let func = dev.get_or_load_custom_func(&format!("upsample2x_{}", suffix(x.dtype())?), "rustyui_ops", PTX)?;
     // Match the eight bytes handled by one CUDA thread, even on the scalar path.
     let values = 8 / x.dtype().size_in_bytes();
@@ -659,10 +700,12 @@ pub fn upsample2x(x: &Tensor) -> Result<Tensor> {
     let (hi, wi) = (h as i32, w as i32);
     macro_rules! go {
         ($t:ty) => {{
-            let xv = on_gpu(&xg)?.as_cuda_slice::<$t>()?.slice(contiguous(xl, "x")?..);
+            let xv = on_gpu(&xg)?.as_cuda_slice::<$t>()?.slice(contiguous(xl, "x")? + first * w..);
             let y = unsafe { dev.alloc::<$t>(n)? };
             let mut k = func.builder();
-            k.arg(&xv).arg(&y).arg(&hi).arg(&wi);
+            k.arg(&xv).arg(&y).arg(&hi).arg(&wi).arg(&plane);
+            // first..end is inside each input plane. Output planes
+            // contain only the expanded span and have no gaps.
             unsafe { k.launch(cfg) }.w()?;
             CudaStorage::wrap_cuda_slice(y, dev.clone())
         }};
@@ -2634,6 +2677,8 @@ pub(crate) fn same_bits(a: &Tensor, b: &Tensor) -> Result<bool> {
     match a.dtype() {
         DType::F32 => compare!(f32, "compare_f32_bits"),
         DType::F16 => compare!(half::f16, "compare_f16_bits"),
+        // The device comparison reads raw 16-bit words without conversion.
+        DType::BF16 => compare!(half::bf16, "compare_f16_bits"),
         other => candle_core::bail!("unsupported activation type {other:?}"),
     }
     let mut value = [0_u32];
@@ -2856,15 +2901,14 @@ pub(crate) enum After<'a> {
 /// the same pass, each sum rounded as add_planes and residual_planes round it
 pub(crate) fn nhwc_to_planes(y: &Tensor, h: usize, w: usize, bias: &Tensor, after: &After) -> Result<Option<Tensor>> {
     let (n, hw, c) = y.dims3()?;
-    let Some(cfg) = token_tile(y.dtype(), n, c, hw, y.layout().start_offset()) else { return Ok(None) };
+    let Some(cfg) = half_tile(y.dtype(), n, c, hw, y.layout().start_offset()) else { return Ok(None) };
     let (e, skip, skip_bias) = match after {
         After::Embedding(e) => (*e, None, None),
         After::Bias => (bias, None, None),
         After::Skip(s, b) => (bias, Some(*s), *b),
     };
-    let fits = |t: &Tensor, len: usize| {
-        t.device().same_device(y.device()) && t.dtype() == DType::F16 && t.is_contiguous() && t.elem_count() == len
-    };
+    let fits =
+        |t: &Tensor, len: usize| t.device().same_device(y.device()) && t.dtype() == y.dtype() && t.is_contiguous() && t.elem_count() == len;
     if h.checked_mul(w) != Some(hw)
         || !fits(bias, c)
         || (matches!(after, After::Embedding(_)) && !fits(e, n * c))
@@ -2880,20 +2924,30 @@ pub(crate) fn nhwc_to_planes(y: &Tensor, h: usize, w: usize, bias: &Tensor, afte
     let (eg, el) = e.storage_and_layout();
     let (sg, sl) = st.storage_and_layout();
     let (pg, pl) = sbt.storage_and_layout();
-    let yv = on_gpu(&yg)?.as_cuda_slice::<half::f16>()?.slice(contiguous(yl, "y")?..);
-    let bv = on_gpu(&bg)?.as_cuda_slice::<half::f16>()?.slice(bl.start_offset()..);
-    let ev = on_gpu(&eg)?.as_cuda_slice::<half::f16>()?.slice(el.start_offset()..);
-    let sv = on_gpu(&sg)?.as_cuda_slice::<half::f16>()?.slice(sl.start_offset()..);
-    let pv = on_gpu(&pg)?.as_cuda_slice::<half::f16>()?.slice(pl.start_offset()..);
-    let out = unsafe { dev.alloc::<half::f16>(n * c * hw)? };
-    let (ci, hwi) = (c as i32, hw as i32);
-    let (has_e, has_skip, has_sb) = (matches!(after, After::Embedding(_)) as i32, skip.is_some() as i32, skip_bias.is_some() as i32);
-    let f = dev.get_or_load_custom_func("nhwc_to_planes_f16", "rustyui_ops", PTX)?;
-    let mut k = f.builder();
-    k.arg(&yv).arg(&bv).arg(&ev).arg(&sv).arg(&pv).arg(&out).arg(&ci).arg(&hwi).arg(&has_e).arg(&has_skip).arg(&has_sb);
-    // The tiles cover every channel and position once.
-    unsafe { k.launch(cfg) }.w()?;
-    Ok(Some(wrap(CudaStorage::wrap_cuda_slice(out, dev.clone()), (n, c, h, w))))
+    macro_rules! run {
+        ($t:ty) => {{
+            let yv = on_gpu(&yg)?.as_cuda_slice::<$t>()?.slice(contiguous(yl, "y")?..);
+            let bv = on_gpu(&bg)?.as_cuda_slice::<$t>()?.slice(bl.start_offset()..);
+            let ev = on_gpu(&eg)?.as_cuda_slice::<$t>()?.slice(el.start_offset()..);
+            let sv = on_gpu(&sg)?.as_cuda_slice::<$t>()?.slice(sl.start_offset()..);
+            let pv = on_gpu(&pg)?.as_cuda_slice::<$t>()?.slice(pl.start_offset()..);
+            let out = unsafe { dev.alloc::<$t>(n * c * hw)? };
+            let (ci, hwi) = (c as i32, hw as i32);
+            let (has_e, has_skip, has_sb) =
+                (matches!(after, After::Embedding(_)) as i32, skip.is_some() as i32, skip_bias.is_some() as i32);
+            let f = dev.get_or_load_custom_func(&format!("nhwc_to_planes_{}", suffix(y.dtype())?), "rustyui_ops", PTX)?;
+            let mut k = f.builder();
+            k.arg(&yv).arg(&bv).arg(&ev).arg(&sv).arg(&pv).arg(&out).arg(&ci).arg(&hwi).arg(&has_e).arg(&has_skip).arg(&has_sb);
+            // The tiles cover every channel and position once.
+            unsafe { k.launch(cfg) }.w()?;
+            Ok(Some(wrap(CudaStorage::wrap_cuda_slice(out, dev.clone()), (n, c, h, w))))
+        }};
+    }
+    match y.dtype() {
+        DType::F16 => run!(half::f16),
+        DType::BF16 => run!(half::bf16),
+        _ => candle_core::bail!("unsupported transpose type"),
+    }
 }
 
 /// Transpose the planes, fusing exact 2x interpolation.
@@ -2901,7 +2955,7 @@ pub(crate) fn expand_tokens(x: &Tensor) -> Result<Tensor> {
     let (b, c, h, w) = x.dims4()?;
     let hw = h * w;
     if !x.is_contiguous()
-        || x.dtype() != DType::F16
+        || !matches!(x.dtype(), DType::F16 | DType::BF16)
         || c == 0
         || !c.is_multiple_of(32)
         || hw == 0
@@ -2913,17 +2967,27 @@ pub(crate) fn expand_tokens(x: &Tensor) -> Result<Tensor> {
     }
     let dev = cuda_dev(x)?;
     let (xg, xl) = x.storage_and_layout();
-    let xv = on_gpu(&xg)?.as_cuda_slice::<half::f16>()?.slice(contiguous(xl, "x")?..);
-    let func = dev.get_or_load_custom_func("expand_tokens_f16", "rustyui_ops", PTX)?;
-    let cfg = LaunchConfig { grid_dim: (hw.div_ceil(32) as u32, (c / 32) as u32, b as u32), block_dim: (32, 8, 1), shared_mem_bytes: 0 };
-    let ohw = hw * 4;
-    let out = unsafe { dev.alloc::<half::f16>(b * ohw * c)? };
-    let (ci, hi, wi) = (c as i32, h as i32, w as i32);
-    let mut launch = func.builder();
-    launch.arg(&xv).arg(&out).arg(&ci).arg(&hi).arg(&wi);
-    // Blocks cover 32 input positions and 32 channels. Each value is stored once per output.
-    unsafe { launch.launch(cfg) }.w()?;
-    Ok(wrap(CudaStorage::wrap_cuda_slice(out, dev.clone()), (b, ohw, c)))
+    macro_rules! run {
+        ($t:ty) => {{
+            let xv = on_gpu(&xg)?.as_cuda_slice::<$t>()?.slice(contiguous(xl, "x")?..);
+            let func = dev.get_or_load_custom_func(&format!("expand_tokens_{}", suffix(x.dtype())?), "rustyui_ops", PTX)?;
+            let cfg =
+                LaunchConfig { grid_dim: (hw.div_ceil(32) as u32, (c / 32) as u32, b as u32), block_dim: (32, 8, 1), shared_mem_bytes: 0 };
+            let ohw = hw * 4;
+            let out = unsafe { dev.alloc::<$t>(b * ohw * c)? };
+            let (ci, hi, wi) = (c as i32, h as i32, w as i32);
+            let mut launch = func.builder();
+            launch.arg(&xv).arg(&out).arg(&ci).arg(&hi).arg(&wi);
+            // Blocks cover 32 input positions and 32 channels. Each value is stored once per output.
+            unsafe { launch.launch(cfg) }.w()?;
+            Ok(wrap(CudaStorage::wrap_cuda_slice(out, dev.clone()), (b, ohw, c)))
+        }};
+    }
+    match x.dtype() {
+        DType::F16 => run!(half::f16),
+        DType::BF16 => run!(half::bf16),
+        _ => candle_core::bail!("unsupported transpose type"),
+    }
 }
 
 /// The LTX VAE's per-channel statistics on a bf16 latent (N, C, ...), torch's rounding:
@@ -4674,6 +4738,10 @@ mod tests {
             assert!(choice(b, c, hw, offset).is_none());
         }
         assert!(token_tile(DType::BF16, 2, 640, 64, 0).is_none());
+        assert!(half_tile(DType::BF16, 1, 128, 1216 * 832, 0).is_some());
+        assert!(half_tile(DType::BF16, 1, 128, 1216 * 832, 1).is_none());
+        assert!(half_tile(DType::F32, 1, 128, 1216 * 832, 0).is_none());
+        assert!(!tuned_device(&candle_core::Device::Cpu));
     }
 
     #[test]
@@ -4723,6 +4791,14 @@ mod tests {
                         let x = src.narrow(0, start, n)?.reshape((2, 3, h, w))?;
                         let expanded = upsample2x(&x)?;
                         assert_eq!(expanded.dims(), &[2, 3, 2 * h, 2 * w]);
+                        if h >= 3 {
+                            let span = upsample2x_rows(&x, 1, h - 1)?;
+                            let want = expanded.narrow(2, 2, 2 * (h - 2))?.contiguous()?;
+                            let actual = span.flatten_all()?.to_vec1::<$ty>()?;
+                            let expect = want.flatten_all()?.to_vec1::<$ty>()?;
+                            assert!(actual.iter().map(|v| v.to_bits()).eq(expect.iter().map(|v| v.to_bits())));
+                        }
+                        assert!(upsample2x_rows(&x, h, h + 1).is_err());
                         let output = expanded.flatten_all()?.to_vec1::<$ty>()?;
                         for (i, pixel) in output.iter().enumerate() {
                             let row = i / (2 * w);

@@ -1,4 +1,6 @@
-//! The SDXL VAE decoder (ldm layout), in bf16 like ComfyUI on an Ada card.
+//! The SDXL VAE (ldm layout), in bf16 like ComfyUI on an Ada card.
+
+mod layout;
 
 use crate::model::{Mapped, Source};
 use crate::nn::{attention, Conv2d, GroupNorm};
@@ -73,6 +75,7 @@ pub fn pytorch_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
 }
 
 pub struct Decoder {
+    layout: layout::Policy,
     post_quant: Conv2d,
     conv_in: Conv2d,
     mid1: Res,
@@ -111,6 +114,12 @@ fn res(s: &Source, p: &str) -> Result<Res> {
 }
 
 impl Decoder {
+    /// Restrict this layout to the measured cuDNN version and device names.
+    /// In verification mode, compare each affected activation before continuing.
+    pub(crate) fn with_layout(mut self, enabled: bool, verify: bool) -> Self {
+        self.layout = layout::Policy::new(self.conv_in.w.device(), enabled, verify);
+        self
+    }
     pub fn load(s: &Source) -> Result<Self> {
         let mut levels = 0;
         while has(s, &format!("decoder.up.{levels}.block.0.conv1.weight")) {
@@ -132,6 +141,7 @@ impl Decoder {
             up.push((blocks, upsample));
         }
         Ok(Decoder {
+            layout: layout::Policy::default(),
             post_quant: conv(s, "post_quant_conv")?,
             conv_in: conv(s, "decoder.conv_in")?,
             mid1: res(s, "decoder.mid.block_1")?,
@@ -166,7 +176,7 @@ impl Decoder {
         h = self.mid2.forward(&self.mid_attn.forward(&self.mid1.forward(&h)?)?)?;
         for (blocks, upsample) in &self.up {
             for b in blocks {
-                h = b.forward(&h)?;
+                h = self.layout.residual(b, &h, layout::Pass::Decode)?;
             }
             if let Some(c) = upsample {
                 // CUDA's stream pool keeps freed blocks until a synchronize.
@@ -176,8 +186,20 @@ impl Decoder {
                 if large {
                     h.device().synchronize()?;
                 }
-                h = crate::kernels::upsample2x(&h)?;
-                h = c.forward(&h)?;
+                if self.layout != layout::Policy::Standard && layout::can_expand(&h, c)? {
+                    let control =
+                        if self.layout == layout::Policy::Verify { Some(c.forward(&crate::kernels::upsample2x(&h)?)?) } else { None };
+                    h = layout::expand(&h, c)?;
+                    if let Some(v) = control {
+                        anyhow::ensure!(crate::kernels::same_bits(&v, &h)?, "decoder expansion mismatch");
+                        eprintln!("[engine] checked VAE expansion {}", v.elem_count());
+                    }
+                    static ACTIVE: std::sync::Once = std::sync::Once::new();
+                    ACTIVE.call_once(|| eprintln!("[engine] selected BF16 VAE layout"));
+                } else {
+                    h = crate::kernels::upsample2x(&h)?;
+                    h = c.forward(&h)?;
+                }
                 if large {
                     h.device().synchronize()?;
                 }
@@ -340,6 +362,7 @@ pub fn encode_tiled_host(
 /// The SDXL VAE encoder (ldm layout) and quant_conv; returns the posterior's mean, as
 /// ComfyUI's DiagonalGaussianRegularizer(sample=False) does.
 pub struct Encoder {
+    layout: layout::Policy,
     conv_in: Conv2d,
     /// per level: res blocks, then a stride-2 downsample conv (padded 0,1,0,1) except the last
     down: Vec<(Vec<Res>, Option<Conv2d>)>,
@@ -352,6 +375,11 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    pub(crate) fn with_layout(mut self, enabled: bool, verify: bool) -> Self {
+        self.layout = layout::Policy::new(self.conv_in.w.device(), enabled, verify);
+        self
+    }
+
     pub fn load(s: &Source) -> Result<Self> {
         let mut down = vec![];
         let mut i = 0;
@@ -374,6 +402,7 @@ impl Encoder {
             i += 1;
         }
         Ok(Encoder {
+            layout: layout::Policy::default(),
             conv_in: conv(s, "encoder.conv_in")?,
             down,
             mid1: res(s, "encoder.mid.block_1")?,
@@ -395,7 +424,8 @@ impl Encoder {
     /// `nhwc` when ComfyUI holds the picture as NHWC memory (a LoadImage's): torch then keeps the
     /// residual stream channels-last (x * 2 - 1, the casts, pads and residual adds all keep it), so
     /// conv_in, the shortcut convs and the downsample convs run on cuDNN's NHWC engines, while
-    /// every conv after a GroupNorm runs plain.
+    /// convs after a GroupNorm normally run in planar order. The optional VAE layout
+    /// reorders only measured full-resolution blocks with identity shortcuts.
     pub fn encode(&self, pixels: &Tensor, nhwc: bool) -> Result<Tensor> {
         crate::profile::scope("vae");
         // process_input: x * 2 - 1 in f32, then the VAE's dtype
@@ -404,7 +434,7 @@ impl Encoder {
         let mut h = run(&self.conv_in, &x)?;
         for (blocks, ds) in &self.down {
             for b in blocks {
-                h = b.forward_cl(&h, nhwc)?;
+                h = self.layout.residual(b, &h, layout::Pass::Encode { nhwc })?;
             }
             if let Some(c) = ds {
                 h = run(c, &h.pad_with_zeros(2, 0, 1)?.pad_with_zeros(3, 0, 1)?)?;

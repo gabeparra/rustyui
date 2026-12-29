@@ -494,7 +494,9 @@ still go through the existing resize path.
 | `--verify-resize` | Compare the CUDA result with the CPU output bit for bit for 4096→1536 bilinear and 6144→2048 Lanczos square reductions of a single f32 RGB image. This adds work. |
 | `--fused-geglu` | **Experimental.** Combine the SDXL feed-forward projection, bias and activation. Requires the `fused-geglu` build feature. |
 | `--tuned-unet` | **Experimental.** Try channels-last SDXL convolutions. Check each layer and input size against the ordinary path during warmup. |
-| `--tuned-esrgan` | **Experimental.** Try a faster f32 cuDNN convolution on 512×512 ESRGAN tiles and combine tile blending with normalization on eligible grids. |
+| `--tuned-esrgan` | **Experimental.** Try a faster f32 cuDNN convolution on full and eligible partial ESRGAN tiles and combine tile blending with normalization on eligible grids. |
+| `--tuned-vae` | **Experimental.** Reduce temporary memory for full-resolution SDXL encoder and decoder convolutions. |
+| `--verify-vae` | Run both VAE paths for eligible layers and require bitwise agreement. This adds work and needs extra memory. |
 | `--half-final` | **Approximate.** Use f16 for a terminal 4× learned upscale of one 1536×1536 image, with f32 blending. Requires one SaveImage and an unshared path, optionally through ImageScale. Can change pixels and increase peak VRAM. |
 
 Choose one residency policy. To override the server flags for one `POST /prompt`, put
@@ -517,7 +519,8 @@ cannot cross precision modes.
 ```
 
 `unet` accepts `auto`, `keep`, `park` or `pin`. The boolean fields are `phased`, `independent`,
-`cuda_graph`, `verify_resize`, `fused_geglu`, `tuned_unet`, `tuned_esrgan` and `half_final`. The integer `checkpoint_cache_mib` defaults to
+`cuda_graph`, `verify_resize`, `fused_geglu`, `tuned_unet`, `tuned_esrgan`, `tuned_vae`, `verify_vae` and `half_final`.
+The integer `checkpoint_cache_mib` defaults to
 zero in a request override and cannot exceed the server's configured limit. The integer
 `checkpoint_prefetch` also defaults to zero and cannot exceed the server's `--checkpoint-prefetch`
 setting. Read-ahead can increase disk contention and slow a busy system. It ends at a checkpoint switch or when the
@@ -534,6 +537,9 @@ standard path. Warmup adds work, and a check on one input does not guarantee
 bitwise equality on every checkpoint. This option leaves sampling precision,
 step count and guidance unchanged.
 
+These options are independent. On an unsupported stack, layout tuning keeps the
+standard kernels.
+
 The optional UNet layout targets stride-one 3×3 convolutions in SDXL residual
 and upsample blocks. It requires cuDNN 9.19.0 on an RTX 4090 or RTX 4070 Ti SUPER.
 It checks the first raw half-precision result for each layer and batch geometry
@@ -544,6 +550,15 @@ convolution. With CUDA Graphs, it prepares the usual prompt keys and values
 together before the first denoiser pass so a replay can hold them without
 retaining scattered temporary buffers. Warm each size before measuring it.
 
+The optional VAE layout targets one BF16 SDXL image at 832×1216,
+1024×1024 or 1536×1536 on the same two devices and cuDNN version. It writes
+the last expansion and normalized features in channels-last order. It restores
+the planar result while adding biases and residuals. It keeps the same spatial
+extent for every convolution. Encoder blocks with a projection shortcut keep
+their original layout. `--verify-vae` enables the path and also runs
+the usual expansion and residual blocks for comparison. On an unsupported
+device or size, both options leave the ordinary VAE in use.
+
 For a 4× f32 ESRGAN operating on a 1024 or 1536 square input in planar
 layout, the optimized blend uses the 512-pixel grid and 32-pixel overlap.
 It accumulates each feathered pixel in the original tile order. The last
@@ -552,13 +567,19 @@ image-sized mask and normalization pass. A lower allocation here need not
 reduce the peak of the entire two-pass workflow.
 
 The optional ESRGAN plan targets the 160-to-32 channel dense convolution in f32,
-on an RTX 4090 or RTX 4070 Ti SUPER with cuDNN 9.19.0. Smaller edge tiles,
-channels-last images and half-precision passes use their regular paths. The
-worker compares the raw output from the first eligible convolution bit for bit
-before reusing the choice with that loaded upscaler. The regular plan remains
-available if the candidate is missing or the check fails. These first-use checks
-cannot guarantee identical pixels for every model and input. Leave both options
-off when reproducing a workflow you haven't checked.
+on an RTX 4090 or RTX 4070 Ti SUPER with cuDNN 9.19.0. It covers 512×512 tiles
+and edges measuring 512×64 or 512×96 in either orientation. Other sizes,
+channels-last images and half-precision passes use their regular paths.
+The worker compares the raw convolution bit for bit on the first tile of
+each eligible shape before reusing the choice with that loaded upscaler.
+
+For a matching 4× model, the last expansion and three 3×3 convolutions can then run in 512-row
+bands. Each band includes four extra rows at a shared boundary. Only its
+central rows contribute to the image. The worker checks the entire raw RGB
+result of the first eligible tile before switching to bands. Each check
+falls back independently. These first-use comparisons cannot guarantee
+identical pixels for every model and input. Leave experimental options off
+when reproducing a workflow you haven't checked.
 
 For per-request kernel timings start the server with
 `RUSTYUI_PROFILE=1`. Synchronization adds overhead, so measure throughput separately.

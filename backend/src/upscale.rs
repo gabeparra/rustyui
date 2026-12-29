@@ -23,17 +23,34 @@ enum DensePlan {
     Tuned,
 }
 
-/// A plan selection belongs to one loaded upscaler. Edges and the half
-/// precision path must never consume the first full tile's check.
-fn dense_conv(x: &Tensor, c: &Conv2d, plan: &Cell<DensePlan>) -> candle_core::Result<Tensor> {
+/// One decision per measured geometry and loaded upscaler. Switching the
+/// orientation of a partial tile can change the cuDNN plan and its rounding.
+struct DensePlans {
+    full: Cell<DensePlan>,
+    edges: [Cell<DensePlan>; 4],
+}
+
+impl DensePlans {
+    fn new(initial: DensePlan) -> Self {
+        Self { full: Cell::new(initial), edges: std::array::from_fn(|_| Cell::new(initial)) }
+    }
+
+    fn select(&self, shape: &[usize]) -> Option<&Cell<DensePlan>> {
+        match shape {
+            [1, 160, 512, 512] => Some(&self.full),
+            [1, 160, 512, 64] => Some(&self.edges[0]),
+            [1, 160, 64, 512] => Some(&self.edges[1]),
+            [1, 160, 512, 96] => Some(&self.edges[2]),
+            [1, 160, 96, 512] => Some(&self.edges[3]),
+            _ => None,
+        }
+    }
+}
+
+fn dense_conv(x: &Tensor, c: &Conv2d, plans: &DensePlans) -> candle_core::Result<Tensor> {
     let standard = || crate::kernels::cudnn_conv(x, &c.w, &[c.padding; 2], &[c.stride; 2], &[1; 2]);
-    if plan.get() == DensePlan::Standard
-        || x.dtype() != DType::F32
-        || x.dims() != [1, 160, 512, 512]
-        || c.w.dims() != [32, 160, 3, 3]
-        || c.padding != 1
-        || c.stride != 1
-    {
+    let Some(plan) = plans.select(x.dims()) else { return standard() };
+    if plan.get() == DensePlan::Standard || x.dtype() != DType::F32 || c.w.dims() != [32, 160, 3, 3] || c.padding != 1 || c.stride != 1 {
         return standard();
     }
     if plan.get() == DensePlan::Tuned {
@@ -78,7 +95,7 @@ fn activated(c: &Conv2d, x: Tensor, nhwc: bool, capture: Option<&mut dyn FnMut(&
 impl Rdb {
     /// The first channels hold the residual input. Subsequent convolutions
     /// append their activations, then conv5 updates the prefix in place.
-    fn update_prefix(&self, buf: &Tensor, width: usize, last: bool, plan: &Cell<DensePlan>) -> Result<()> {
+    fn update_prefix(&self, buf: &Tensor, width: usize, last: bool, plan: &DensePlans) -> Result<()> {
         use crate::kernels::EsrganStore;
         let capacity = buf.dim(0)?.checked_sub(width).context("missing ESRGAN skip space")?;
         let mut channels = width;
@@ -170,8 +187,37 @@ fn write_tile(dst: &Tensor, tile: &Tensor, y: usize, x: usize) -> Result<()> {
     Ok(())
 }
 
+/// A final 2x expansion followed by three radius-one convolutions.
+/// Four halo rows keep both boundaries on nearest-neighbor pairs.
+/// Only disjoint central rows are copied back into each RGB plane.
+fn finish_bands(h: &Tensor, up: &Conv2d, hr: &Conv2d, last: &Conv2d) -> Result<Tensor> {
+    let (_, _, height, width) = h.dims4()?;
+    let (rows, cols) = (2 * height, 2 * width);
+    let canvas = Tensor::zeros((1, 3, rows, cols), DType::F32, h.device())?;
+    let dst = canvas.flatten_all()?;
+    for y in (0..rows).step_by(512) {
+        let end = (y + 512).min(rows);
+        let lo = y.saturating_sub(4);
+        let hi = (end + 4).min(rows);
+        let wide = crate::kernels::upsample2x_rows(h, lo / 2, hi / 2)?;
+        let first = activated(up, wide, false, None)?;
+        let high = activated(hr, first, false, None)?;
+        let rgb = run_conv(last, &high, false)?;
+        drop(high);
+        anyhow::ensure!(rgb.is_contiguous() && rgb.dims() == [1, 3, hi - lo, cols], "unexpected RGB band");
+        let flat = rgb.flatten_all()?;
+        for channel in 0..3 {
+            let start = (channel * (hi - lo) + y - lo) * cols;
+            let src = flat.narrow(0, start, (end - y) * cols)?;
+            dst.slice_set(&src, 0, (channel * rows + y) * cols)?;
+        }
+    }
+    Ok(canvas)
+}
+
 pub struct Esrgan {
-    dense_plan: Cell<DensePlan>,
+    dense_plans: DensePlans,
+    tail_plan: Cell<DensePlan>,
     first: Conv2d,
     blocks: Vec<[Rdb; 3]>,
     trunk: Conv2d,
@@ -206,7 +252,8 @@ impl Esrgan {
             blocks.push([block(a)?, block(b)?, block(c)?]);
         }
         Ok(Self {
-            dense_plan: Cell::new(DensePlan::Standard),
+            dense_plans: DensePlans::new(DensePlan::Standard),
+            tail_plan: Cell::new(DensePlan::Standard),
             first: cast(&self.first)?,
             blocks,
             trunk: cast(&self.trunk)?,
@@ -246,8 +293,10 @@ impl Esrgan {
         let (last_i, hr_i) = (idx[idx.len() - 1], idx[idx.len() - 2]);
         let up: Vec<Conv2d> = idx[..idx.len() - 2].iter().map(|n| conv(&sd, &format!("model.{n}"), dev)).collect::<Result<_>>()?;
         let scale = 1 << up.len();
+        let plan = if tuned && crate::kernels::tuned_device(dev) { DensePlan::Check } else { DensePlan::Standard };
         Ok(Esrgan {
-            dense_plan: Cell::new(if tuned && crate::kernels::tuned_device(dev) { DensePlan::Check } else { DensePlan::Standard }),
+            dense_plans: DensePlans::new(plan),
+            tail_plan: Cell::new(plan),
             first: conv(&sd, "model.0", dev)?,
             trunk: conv(&sd, &format!("model.1.sub.{i}"), dev)?,
             blocks,
@@ -292,9 +341,9 @@ impl Esrgan {
                 buf.slice_set(&start, 0, 0)?;
                 buf.slice_set(&start, 0, channels)?;
                 for [a, b, c] in &self.blocks {
-                    a.update_prefix(&buf, features, false, &self.dense_plan)?;
-                    b.update_prefix(&buf, features, false, &self.dense_plan)?;
-                    c.update_prefix(&buf, features, true, &self.dense_plan)?;
+                    a.update_prefix(&buf, features, false, &self.dense_plans)?;
+                    b.update_prefix(&buf, features, false, &self.dense_plans)?;
+                    c.update_prefix(&buf, features, true, &self.dense_plans)?;
                 }
                 h = buf.narrow(0, 0, features)?.unsqueeze(0)?;
             } else {
@@ -314,7 +363,32 @@ impl Esrgan {
         drop(fea);
         stage(1, &h)?;
         let mut k = 2;
-        for u in &self.up {
+        let mut comparison = None;
+        for (index, u) in self.up.iter().enumerate() {
+            let last_expansion = index + 1 == self.up.len();
+            if last_expansion
+                && self.up.len() == 2
+                && !capture
+                && !nhwc
+                && self.dense_plans.full.get() == DensePlan::Tuned
+                && self.tail_plan.get() != DensePlan::Standard
+                && h.dims() == [1, 64, 1024, 1024]
+                && h.is_contiguous()
+                && h.dtype() == DType::F32
+                && [(u, 64), (&self.hr, 64), (&self.last, 3)].into_iter().all(|(c, out)| {
+                    c.stride == 1
+                        && c.padding == 1
+                        && c.b.as_ref().is_some_and(|b| b.dims() == [out] && b.is_contiguous() && b.dtype() == DType::F32)
+                        && c.w.dtype() == DType::F32
+                        && c.w.dims() == [out, 64, 3, 3]
+                })
+            {
+                if self.tail_plan.get() == DensePlan::Tuned {
+                    return finish_bands(&h, u, &self.hr, &self.last);
+                }
+                self.tail_plan.set(DensePlan::Standard);
+                comparison = Some(finish_bands(&h, u, &self.hr, &self.last)?);
+            }
             let wide = crate::kernels::upsample2x(&h)?;
             drop(h);
             stage(k, &wide)?;
@@ -327,6 +401,14 @@ impl Esrgan {
         h = activated(&self.hr, h, nhwc, if capture { Some(&mut save) } else { None })?;
         stage(k + 1, &h)?;
         let out = run_conv(&self.last, &h, nhwc)?;
+        if let Some(banded) = comparison {
+            if crate::kernels::same_bits(&out, &banded)? {
+                self.tail_plan.set(DensePlan::Tuned);
+                eprintln!("[engine] checked full ESRGAN RGB tile against 512-row bands");
+            } else {
+                eprintln!("[engine] ESRGAN band result differed, keeping full tiles");
+            }
+        }
         stage(k + 2, &out)?;
         Ok(out)
     }
@@ -334,7 +416,7 @@ impl Esrgan {
     /// comfy.utils.tiled_scale with tile 512, overlap 32, then clamp to [0, 1].
     /// image: (1, 3, h, w) f32 in [0, 1]; `nhwc` when ComfyUI holds it as NHWC memory.
     pub fn upscale(&self, image: &Tensor, nhwc: bool) -> Result<Tensor> {
-        let compact = !nhwc && self.dense_plan.get() != DensePlan::Standard && self.first.w.dtype() == DType::F32;
+        let compact = !nhwc && self.dense_plans.full.get() != DensePlan::Standard && self.first.w.dtype() == DType::F32;
         Self::tiled(image, self.scale, compact, |tile| self.call(tile, nhwc))
     }
 
@@ -507,6 +589,45 @@ mod tests {
 
     #[test]
     #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_bands_cover_odd_widths_and_both_sides_of_seams() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let (h, w) = (521, 7);
+        let x = Tensor::from_vec((0..3 * h * w).map(|i| (i % 251) as f32 / 256.).collect::<Vec<_>>(), (1, 3, h, w), &dev)?;
+        // Select the preceding, same and following row in each successive
+        // color channel. Three convolutions reach three rows across the seam.
+        let mut weight = vec![0_f32; 3 * 3 * 3 * 3];
+        for c in 0..3 {
+            weight[(c * 3 + c) * 9 + c * 3 + 1] = 1.;
+        }
+        let layer = Conv2d {
+            w: Tensor::from_vec(weight, (3, 3, 3, 3), &dev)?,
+            b: Some(Tensor::zeros(3, DType::F32, &dev)?),
+            padding: 1,
+            stride: 1,
+        };
+        let first = activated(&layer, crate::kernels::upsample2x(&x)?, false, None)?;
+        let second = activated(&layer, first, false, None)?;
+        let expected = run_conv(&layer, &second, false)?;
+        let result = finish_bands(&x, &layer, &layer, &layer)?;
+        assert!(crate::kernels::same_bits(&result, &expected)?);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_checks_belong_to_individual_geometries() {
+        let choices = DensePlans::new(DensePlan::Check);
+        for shape in [[1, 160, 96, 96], [2, 160, 512, 512], [1, 160, 512, 32], [1, 128, 512, 64]] {
+            assert!(choices.select(&shape).is_none());
+        }
+        choices.select(&[1, 160, 512, 64]).unwrap().set(DensePlan::Tuned);
+        assert_eq!(choices.select(&[1, 160, 64, 512]).unwrap().get(), DensePlan::Check);
+        assert_eq!(choices.full.get(), DensePlan::Check);
+        let disabled = DensePlans::new(DensePlan::Standard);
+        assert_eq!(disabled.select(&[1, 160, 512, 64]).unwrap().get(), DensePlan::Standard);
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
     fn sdxl_cuda_dense_plan_checks_the_first_full_tile() -> Result<()> {
         let dev = Device::new_cuda(0)?;
         let mut seed = 49u32;
@@ -519,11 +640,11 @@ mod tests {
                 .collect();
             Ok(Tensor::from_vec(values, shape, &dev)?)
         };
-        let plan = Cell::new(DensePlan::Check);
+        let plan = DensePlans::new(DensePlan::Check);
         let c = Conv2d { w: make(&[32, 160, 3, 3], 0.029)?, b: None, padding: 1, stride: 1 };
         let edge = make(&[1, 160, 32, 64], 1.0)?;
         let _ = dense_conv(&edge, &c, &plan)?;
-        assert_eq!(plan.get(), DensePlan::Check);
+        assert_eq!(plan.full.get(), DensePlan::Check);
         // A different spatial size has no tuned plan, even in the CUDA backend.
         assert!(crate::kernels::esrgan_dense_conv(&edge, &c.w)?.is_none());
         for scale in [1.3, 0.02] {
@@ -531,8 +652,22 @@ mod tests {
             let reference = c.without_bias(&x)?;
             let candidate = dense_conv(&x, &c, &plan)?;
             assert!(crate::kernels::same_bits(&reference, &candidate)?);
-            assert_ne!(plan.get(), DensePlan::Check);
+            assert_ne!(plan.full.get(), DensePlan::Check);
         }
+        let mut tuned = 0;
+        for (h, w) in [(512, 64), (64, 512), (512, 96), (96, 512)] {
+            let state = plan.select(&[1, 160, h, w]).unwrap();
+            assert_eq!(state.get(), DensePlan::Check);
+            for scale in [0.33, 1.25] {
+                let x = make(&[1, 160, h, w], scale)?;
+                let reference = c.without_bias(&x)?;
+                let candidate = dense_conv(&x, &c, &plan)?;
+                assert!(crate::kernels::same_bits(&reference, &candidate)?);
+                assert_ne!(state.get(), DensePlan::Check);
+            }
+            tuned += usize::from(state.get() == DensePlan::Tuned);
+        }
+        eprintln!("SDXL tuned ESRGAN edge shapes: {tuned}");
         let pos = Tensor::from_vec(vec![0_f32; 513], 513, &dev)?;
         let mut changed = vec![0_f32; 513];
         changed[512] = -0.0;
@@ -575,7 +710,7 @@ mod tests {
                     if i == 2 {
                         reference = (reference.affine(0.2, 0.)? + &skip)?;
                     }
-                    block.update_prefix(&scratch, 64, i == 2, &Cell::new(DensePlan::Standard))?;
+                    block.update_prefix(&scratch, 64, i == 2, &DensePlans::new(DensePlan::Standard))?;
                     assert_eq!(bits(&prefix)?, bits(&reference)?);
                 }
                 assert_eq!(bits(&scratch.narrow(0, 192, 64)?)?, bits(&reference)?);

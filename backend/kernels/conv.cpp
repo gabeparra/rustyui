@@ -165,13 +165,23 @@ std::string unet_plan(const std::string &tag, bool up) {
     return "";
 }
 
-// The fourth 3x3 convolution in a full ESRGAN dense block is unusually
+// Restrict engine 34 to the exact full and edge descriptors we measured.
+// A square corner or any different tile grid keeps the default plan.
+constexpr int64_t esrgan_workspace(int64_t h, int64_t w) {
+    if (h == 512 && w == 512) return 1572992;
+    if ((h == 64 && w == 512) || (h == 512 && w == 64)) return 196736;
+    if ((h == 96 && w == 512) || (h == 512 && w == 96)) return 295040;
+    return 0;
+}
+static_assert(esrgan_workspace(96, 96) == 0 && esrgan_workspace(512, 128) == 0);
+
+// The fourth 3x3 convolution in the ESRGAN dense block is unusually
 // slow with the instant heuristic on these two Ada cards. Restrict the
 // alternative to the tested release, device, reference tag and workspace.
 // All other descriptors keep cuDNN's regular order of preference.
 bool try_esrgan_plan(State &st, cudaStream_t stream, cudnn_frontend::OperationGraph &graph,
-                     const std::string &key, void *x, void *y, void *w) {
-    if (!qualified_device()) return false;
+                     const std::string &key, void *x, void *y, void *w, int64_t workspace) {
+    if (!workspace || !qualified_device()) return false;
     for (auto mode : {CUDNN_HEUR_MODE_INSTANT, CUDNN_HEUR_MODE_B, CUDNN_HEUR_MODE_FALLBACK}) {
         try {
             auto h = cudnn_frontend::EngineHeuristicsBuilder().setOperationGraph(graph).setHeurMode(mode).build();
@@ -180,7 +190,7 @@ bool try_esrgan_plan(State &st, cudaStream_t stream, cudnn_frontend::OperationGr
             for (auto &config : candidates) {
                 try {
                     auto plan = cudnn_frontend::ExecutionPlanBuilder().setHandle(st.handle).setEngineConfig(config, graph.getTag()).build();
-                    if (plan.getTag() != "ConvFwd_eng34_k2=2_k4=1_k5=0_k6=0_k7=0_k19=0" || plan.getWorkspaceSize() != 1572992) continue;
+                    if (plan.getTag() != "ConvFwd_eng34_k2=2_k4=1_k5=0_k6=0_k7=0_k19=0" || plan.getWorkspaceSize() != workspace) continue;
                     bool oom = false;
                     if (run_plan(st, stream, plan, x, y, w, oom) != CUDNN_STATUS_SUCCESS) return false;
                     std::fprintf(stderr, "[engine] selected tuned ESRGAN convolution (%s)\n", plan.getTag().c_str());
@@ -337,11 +347,11 @@ int rustyui_conv(void *stream_, int op_kind, int dtype, int nhwc, int nd, const 
                         // A plan cached for this key must always be the candidate.
                         // Otherwise a later alignment could skip the bit check.
                         if (pass != 0 || dtype != 2 || nhwc || nd != 4 || ax != 32 || aw != 32 || ay != 32 ||
-                            x_dim[0] != 1 || x_dim[1] != 160 || x_dim[2] != 512 || x_dim[3] != 512 ||
+                            x_dim[0] != 1 || x_dim[1] != 160 ||
                             w_dim[0] != 32 || w_dim[1] != 160 || w_dim[2] != 3 || w_dim[3] != 3 ||
                             pad[0] != 1 || pad[1] != 1 || stride[0] != 1 || stride[1] != 1 || dil[0] != 1 || dil[1] != 1 ||
                             plan.getTag() != "ConvFwd_eng28_k2=3_k3=0") return 1;
-                        return try_esrgan_plan(st, stream, graph, key, x, y, w) ? 0 : 1;
+                        return try_esrgan_plan(st, stream, graph, key, x, y, w, esrgan_workspace(x_dim[2], x_dim[3])) ? 0 : 1;
                     }
                     if (run_plan(st, stream, plan, x, y, w, oom) != CUDNN_STATUS_SUCCESS) {
                         if (unet) return 1;

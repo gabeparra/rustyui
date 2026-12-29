@@ -1603,7 +1603,7 @@ impl Engine {
                     patching: Default::default(),
                 };
                 let tl = Instant::now();
-                let e = Rc::new(Encoder::load(&src)?);
+                let e = Rc::new(Encoder::load(&src)?.with_layout(self.sdxl.tuned_vae, self.sdxl.verify_vae));
                 self.dev.synchronize()?;
                 self.timings.push(("load vae encoder".into(), tl.elapsed().as_secs_f64()));
                 self.vae_enc = Some((path.to_path_buf(), e.clone()));
@@ -1686,7 +1686,7 @@ impl Engine {
                     patching: Default::default(),
                 };
                 let tl = Instant::now();
-                let d = Rc::new(Decoder::load(&src)?);
+                let d = Rc::new(Decoder::load(&src)?.with_layout(self.sdxl.tuned_vae, self.sdxl.verify_vae));
                 self.dev.synchronize()?;
                 self.timings.push(("load vae decoder".into(), tl.elapsed().as_secs_f64()));
                 self.vae_dec = Some((path.to_path_buf(), d.clone()));

@@ -24,6 +24,8 @@ pub struct Options {
     pub half_final: bool,
     pub tuned_esrgan: bool,
     pub tuned_unet: bool,
+    pub tuned_vae: bool,
+    pub verify_vae: bool,
     pub fused_geglu: bool,
     pub cuda_graph: bool,
     pub checkpoint_cache_mib: u32,
@@ -78,6 +80,8 @@ impl Options {
             half_final: has("--half-final"),
             tuned_esrgan: has("--tuned-esrgan"),
             tuned_unet: has("--tuned-unet"),
+            tuned_vae: has("--tuned-vae"),
+            verify_vae: has("--verify-vae"),
             fused_geglu,
             cuda_graph: has("--cuda-graph"),
             checkpoint_cache_mib,
@@ -298,6 +302,8 @@ mod tests {
             Options { half_final: true, ..graph },
             Options { tuned_esrgan: true, ..graph },
             Options { tuned_unet: true, ..graph },
+            Options { tuned_vae: true, ..graph },
+            Options { verify_vae: true, ..graph },
             Options { fused_geglu: true, ..graph },
             Options { phased: true, ..graph },
             Options { verify_resize: true, ..graph },
@@ -338,7 +344,10 @@ mod tests {
     #[test]
     fn tuned_plans_are_opt_in_and_independent_of_precision() {
         let options = Options::default();
-        assert!(!options.tuned_esrgan && !options.tuned_unet);
+        assert!(!options.tuned_esrgan && !options.tuned_unet && !options.tuned_vae && !options.verify_vae);
+        let d = Options::from_args(&["--tuned-vae".to_owned(), "--verify-vae".to_owned()]).unwrap();
+        assert_eq!(d, Options { tuned_vae: true, verify_vae: true, ..options });
+        assert_eq!(d, options.request(&json!({"rustyui_sdxl":{"tuned_vae":true,"verify_vae":true}})).unwrap());
         let layout = Options::from_args(&["--tuned-unet".into()]).unwrap();
         assert!(layout.tuned_unet && !layout.tuned_esrgan);
         assert_eq!(options.request(&json!({"rustyui_sdxl":{"tuned_unet":true}})).unwrap(), layout);

@@ -219,9 +219,9 @@ __device__ void group_norm_apply(const T *x, T *y, const T *gamma, const T *beta
 // covers 32 channels and 128 positions. The padding keeps the transpose
 // aligned for groups of four half values. The Rust launcher checks HW,
 // start offsets and channels before choosing these two kernels.
-extern "C" __global__ void group_norm_tokens_f16(const __half *x, __half *y, const __half *gamma,
-                                                const __half *beta, const float *stats, int C, int HW, int G, int silu) {
-    __shared__ __align__(8) __half tile[32][132];
+template <typename T> __device__ __forceinline__ void group_norm_tokens(const T *x, T *y, const T *gamma,
+                                                const T *beta, const float *stats, int C, int HW, int G, int silu) {
+    __shared__ __align__(8) T tile[32][132];
     const int channel = blockIdx.y * 32, first = blockIdx.x * 128, batch = blockIdx.z;
     const int tx = threadIdx.x, ty = threadIdx.y, pos = first + tx * 4;
     if (pos < HW) {
@@ -241,6 +241,14 @@ extern "C" __global__ void group_norm_tokens_f16(const __half *x, __half *y, con
     for (int j = ty; j < 128; j += 8) {
         if (first + j < HW) y[((long)batch * HW + first + j) * C + channel + tx] = tile[tx][j];
     }
+}
+extern "C" __global__ void group_norm_tokens_f16(const __half *x, __half *y, const __half *gamma,
+                                                const __half *beta, const float *stats, int C, int HW, int G, int silu) {
+    group_norm_tokens<__half>(x, y, gamma, beta, stats, C, HW, G, silu);
+}
+extern "C" __global__ void group_norm_tokens_bf16(const __nv_bfloat16 *x, __nv_bfloat16 *y, const __nv_bfloat16 *gamma,
+                                                const __nv_bfloat16 *beta, const float *stats, int C, int HW, int G, int silu) {
+    group_norm_tokens<__nv_bfloat16>(x, y, gamma, beta, stats, C, HW, G, silu);
 }
 
 extern "C" __global__ void tokens_to_planes_tile_f16(const __half *t, const __half *r, __half *out,
@@ -1961,9 +1969,9 @@ template <typename T> __device__ void tokens_to_planes(const T *t, const T *r, T
 template <typename T> struct alignas(2 * sizeof(T)) Vec2 {
     T v[2];
 };
-template <typename T> __device__ void upsample2x(const T *x, T *y, int H, int W) {
+template <typename T> __device__ void upsample2x(const T *x, T *y, int H, int W, int input_plane) {
     const int p = blockIdx.y, hw = H * W;
-    const T *xp = x + (long)p * hw;
+    const T *xp = x + (long)p * input_plane;
     T *yp = y + (long)p * 4 * hw;
     constexpr int count = 8 / sizeof(T);
     const int i0 = (blockIdx.x * blockDim.x + threadIdx.x) * count;
@@ -2015,7 +2023,9 @@ template <typename T> __device__ void upsample2x(const T *x, T *y, int H, int W)
                                                    int ec2) {                                                      \
         add_planes<T>(x, e, e2, y, hw, ec, ec2);                                                                   \
     }                                                                                                              \
-    extern "C" __global__ void upsample2x_##SUFFIX(const T *x, T *y, int H, int W) { upsample2x<T>(x, y, H, W); }  \
+    extern "C" __global__ void upsample2x_##SUFFIX(const T *x, T *y, int H, int W, int plane) {                    \
+        upsample2x<T>(x, y, H, W, plane);                                                                          \
+    }                                                                                                              \
     extern "C" __global__ void planes_to_tokens_##SUFFIX(const T *x, T *y, int B, int C, int HW) {                 \
         planes_to_tokens<T>(x, y, B, C, HW);                                                                       \
     }                                                                                                              \
@@ -2080,9 +2090,9 @@ extern "C" __global__ void sdxl_lanczos_y(const uint8_t* tmp, const uint32_t* ax
 }
 
 // A convolution's NHWC output (B, HW, C) + bias, then + e (a value per (n, channel)) or the biased skip, each sum rounded, as planes
-extern "C" __global__ void nhwc_to_planes_f16(const __half *t, const __half *bias, const __half *e, const __half *skip, const __half *sb,
-                                              __half *out, int C, int HW, int has_e, int has_skip, int has_sb) {
-    __shared__ __align__(8) __half tile[32][132];
+template <typename T> __device__ __forceinline__ void nhwc_to_planes(const T *t, const T *bias, const T *e, const T *skip, const T *sb,
+                                              T *out, int C, int HW, int has_e, int has_skip, int has_sb) {
+    __shared__ __align__(8) T tile[32][132];
     const int channel = blockIdx.y * 32, first = blockIdx.x * 128, batch = blockIdx.z;
     const int tx = threadIdx.x, ty = threadIdx.y, pos = first + tx * 4;
 #pragma unroll
@@ -2097,28 +2107,36 @@ extern "C" __global__ void nhwc_to_planes_f16(const __half *t, const __half *bia
         const long p = (long)batch * C + c, at = p * HW + pos;
         const float b = to_f(bias[c]), ev = has_e ? to_f(e[p]) : 0.f, s = has_sb ? to_f(sb[c]) : 0.f;
         auto v = vload(&tile[i][tx * 4]);
-        Vec4<__half> r;
+        Vec4<T> r;
         if (has_skip) r = vload(skip + at);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            __half z = from_f<__half>(to_f(v.v[j]) + b);
-            if (has_e) z = from_f<__half>(to_f(z) + ev);
+            T z = from_f<T>(to_f(v.v[j]) + b);
+            if (has_e) z = from_f<T>(to_f(z) + ev);
             if (has_skip) {
-                __half k = r.v[j];
-                if (has_sb) k = from_f<__half>(to_f(k) + s);
-                z = from_f<__half>(to_f(k) + to_f(z));
+                T k = r.v[j];
+                if (has_sb) k = from_f<T>(to_f(k) + s);
+                z = from_f<T>(to_f(k) + to_f(z));
             }
             v.v[j] = z;
         }
         vstore(out + at, v);
     }
 }
+extern "C" __global__ void nhwc_to_planes_f16(const __half *t, const __half *bias, const __half *e, const __half *skip, const __half *sb,
+                                              __half *out, int C, int HW, int has_e, int has_skip, int has_sb) {
+    nhwc_to_planes<__half>(t, bias, e, skip, sb, out, C, HW, has_e, has_skip, has_sb);
+}
+extern "C" __global__ void nhwc_to_planes_bf16(const __nv_bfloat16 *t, const __nv_bfloat16 *bias, const __nv_bfloat16 *e, const __nv_bfloat16 *skip, const __nv_bfloat16 *sb,
+                                              __nv_bfloat16 *out, int C, int HW, int has_e, int has_skip, int has_sb) {
+    nhwc_to_planes<__nv_bfloat16>(t, bias, e, skip, sb, out, C, HW, has_e, has_skip, has_sb);
+}
 
 // Transpose NCHW to NHWC, duplicating pixels as nearest_to would for 2x.
 // One warp reads a contiguous row of pixels, then writes contiguous channels.
-extern "C" __global__ void expand_tokens_f16(const __half *x, __half *out,
+template <typename T> __device__ __forceinline__ void expand_tokens(const T *x, T *out,
                                                int C, int H, int W) {
-    __shared__ __half tile[32][34];
+    __shared__ T tile[32][34];
     const int base = blockIdx.y * 32, start = blockIdx.x * 32, batch = blockIdx.z;
     const int tx = threadIdx.x, ty = threadIdx.y, hw = H * W;
 #pragma unroll
@@ -2130,15 +2148,23 @@ extern "C" __global__ void expand_tokens_f16(const __half *x, __half *out,
     for (int i = ty; i < 32; i += 8) {
         int pos = start + i;
         if (pos < hw) {
-            const __half value = tile[tx][i];
+            const T value = tile[tx][i];
             const long pixel = (long)batch * hw * 4 + 2L * (pos + (pos / W) * W);
-            __half *y = out + pixel * C + base + tx;
+            T *y = out + pixel * C + base + tx;
             y[0] = value;
             y[C] = value;
             y[(long) W * 2 * C] = value;
             y[((long) W * 2 + 1) * C] = value;
         }
     }
+}
+extern "C" __global__ void expand_tokens_f16(const __half *x, __half *out,
+                                               int C, int H, int W) {
+    expand_tokens<__half>(x, out, C, H, W);
+}
+extern "C" __global__ void expand_tokens_bf16(const __nv_bfloat16 *x, __nv_bfloat16 *out,
+                                               int C, int H, int W) {
+    expand_tokens<__nv_bfloat16>(x, out, C, H, W);
 }
 
 // Compare the raw convolution outputs before bias or activation. The

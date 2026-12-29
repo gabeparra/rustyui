@@ -391,8 +391,9 @@ fn run_jobs(srv: &Arc<Server>) -> (String, Instant) {
             }
         };
         let result = (|| {
-            // An execution policy owns its cache, including precision and CLIP rounding state.
-            if engine.as_ref().is_some_and(|e| e.sdxl != job.sdxl) {
+            // Keep weights across replay toggles. Precision, scheduling and
+            // residency changes still start a clean session.
+            if engine.as_mut().is_some_and(|e| !e.reconfigure(job.sdxl)) {
                 engine = None;
             }
             if engine.is_none() {

@@ -162,7 +162,7 @@ enum Val {
 }
 
 pub struct Engine {
-    pub sdxl: sdxl::Options,
+    sdxl: sdxl::Options,
     final_upscale: Option<String>,
     // Cold execution order matters. Only the first encode gets unrounded adapter weights.
     previous_text: Option<Vec<u64>>,
@@ -305,6 +305,21 @@ fn dump_val(key: &str, v: &Val, d: &mut HashMap<String, Tensor>) -> Result<()> {
 }
 
 impl Engine {
+    /// Apply a lossless replay toggle between prompts. Reject changes that
+    /// require a new session before touching this engine's caches.
+    pub(crate) fn reconfigure(&mut self, next: sdxl::Options) -> bool {
+        if !self.sdxl.same_session(next) {
+            return false;
+        }
+        if self.sdxl.cuda_graph && !next.cuda_graph {
+            if let Some(unet) = self.unet.as_mut() {
+                unet.base.drop_graphs();
+            }
+        }
+        self.sdxl = next;
+        true
+    }
+
     pub fn new(out_dir: &Path, sdxl: sdxl::Options) -> Result<Self> {
         let dev = Device::new_cuda(0)?;
         let models = crate::paths::models_dir();
@@ -440,7 +455,13 @@ impl Engine {
         if let Some(f) = self.files.get(path) {
             return Ok(f.clone());
         }
-        let f = File::open(path)?;
+        let f = if self.sdxl.checkpoint_cache_mib > 0 && path.starts_with(self.models.join("checkpoints")) {
+            let limit = (self.sdxl.checkpoint_cache_mib as usize).saturating_mul(1 << 20);
+            let used = self.files.values().map(|f| f.cached_bytes()).sum();
+            File::open_checkpoint(path, &self.dev, limit.saturating_sub(used))?
+        } else {
+            File::open(path)?
+        };
         self.files.insert(path.to_path_buf(), f.clone());
         Ok(f)
     }
@@ -1342,6 +1363,7 @@ impl Engine {
                 let den: Box<dyn Denoise + '_> = if plain {
                     Box::new(
                         CfgDenoiser::new(&loaded.base, &disc, &pos[0], &neg[0], cfg as f32, skip_uncond, (w * 8, h * 8), &self.dev)?
+                            .with_graph(self.sdxl.cuda_graph && steps >= 4)
                             .with_couple(m.couple.clone()),
                     )
                 } else {
@@ -1424,6 +1446,11 @@ impl Engine {
             }
         };
         self.dev.synchronize()?;
+        if self.sdxl.cuda_graph {
+            if let Some(loaded) = &self.unet {
+                loaded.base.trim_graphs();
+            }
+        }
         self.vram();
         // DynamicVRAM moved the model's buffers to the card as it loaded it, and keeps them there
         // until it unloads the model (rustyui's /free, which ends the engine); a hooked sampler ran
@@ -1910,6 +1937,7 @@ struct CfgDenoiser<'a> {
     /// the same for the calls that do not batch: each side's context and adm repeated to b
     rep: Option<(usize, Vec<Tensor>, Vec<Tensor>)>,
     _kv: crate::unet::KvCache,
+    cuda_graph: bool,
 }
 
 /// sampling_function's cfg 1 optimization: at a cfg math.isclose to 1 ComfyUI passes no negative to
@@ -1989,7 +2017,13 @@ impl<'a> CfgDenoiser<'a> {
             cat: None,
             rep: None,
             _kv: crate::unet::KvCache::begin(),
+            cuda_graph: false,
         })
+    }
+
+    fn with_graph(mut self, requested: bool) -> Self {
+        self.cuda_graph = requested && (self.batched || self.skip_uncond) && !crate::profile::enabled();
+        self
     }
 
     fn with_couple(mut self, couple: Option<Rc<crate::unet::Couple>>) -> Self {
@@ -2000,6 +2034,10 @@ impl<'a> CfgDenoiser<'a> {
     /// one UNet call, its batch's chunks the given sides (cond_or_uncond: 0 the positive)
     fn call(&self, x: &Tensor, t: &[f32], ctx: &Tensor, y: &Tensor, sides: &[usize]) -> Result<Tensor> {
         match &self.couple {
+            None if self.cuda_graph => {
+                let key = (self.ctx[0].id(), self.batched.then(|| self.ctx[1].id()));
+                self.unet.forward_graph(x, t, ctx, y, key, self.dev)
+            }
             None => self.unet.forward(x, t, ctx, y, self.dev),
             Some(c) => {
                 self.unet.forward_couple(x, t, ctx, y, None, Some(&crate::unet::CoupleCall { couple: c, sides: sides.to_vec() }), self.dev)
@@ -2587,7 +2625,12 @@ impl Drop for Engine {
             (t.elapsed().as_secs_f64() - dropped) * 1e3,
             synced.err().map(|e| format!(" (synchronize: {e})")).unwrap_or_default()
         );
-        let files: Vec<File> = self.files.drain().filter_map(|(_, f)| Rc::try_unwrap(f).ok()).collect();
+        let mut files: Vec<File> = self.files.drain().filter_map(|(_, f)| Rc::try_unwrap(f).ok()).collect();
+        // Reclaim the session's RAM budget before the next worker can
+        // allocate another checkpoint. File mappings can still go later.
+        for f in &mut files {
+            f.drop_cache();
+        }
         if !files.is_empty() {
             // (a file something else still holds, none should, stays with that owner)
             let _ = std::thread::Builder::new().name("unmap".into()).spawn(move || drop(files));

@@ -242,3 +242,35 @@ pub fn nearest_to(x: &Tensor, oh: usize, ow: usize) -> Result<Tensor> {
     let cols = Tensor::new(idx(ow, w), x.device())?;
     x.index_select(&rows, 2)?.index_select(&cols, 3)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_split_attention_combines_both_key_tiles() -> Result<()> {
+        let dev = candle_core::Device::new_cuda(0)?;
+        // Eight heads trigger a split on both Ada cards. Twenty heads
+        // exercise the 768x512 positive-only UNet case on the 4090.
+        for (heads, dim) in [(8, 32), (8, 64), (20, 64)] {
+            let width = heads * dim;
+            let q = Tensor::zeros((1, 384, width), DType::F16, &dev)?;
+            let k = Tensor::zeros((1, 512, width), DType::F16, &dev)?;
+            let tile = |v| Tensor::full(half::f16::from_f32(v), (1, 256, width), &dev);
+            let v = Tensor::cat(&[tile(-0.5)?, tile(1.5)?], 1)?;
+            let out = if dim == 64 {
+                attention(&q, &k, &v, heads, None)?
+            } else {
+                // The split kernel must use the row width of its scratch
+                // allocation, including for narrower packed heads.
+                let split = |x: &Tensor| x.reshape((1, x.dim(1)?, heads, dim));
+                let scale = (dim as f32).sqrt().recip();
+                candle_flash_attn::flash_attn(&split(&q)?, &split(&k)?, &split(&v)?, scale, false)?.reshape(q.shape())?
+            };
+            assert_eq!(out.dims(), q.dims());
+            assert!(out.flatten_all()?.to_vec1::<half::f16>()?.iter().all(|x| x.to_f32() == 0.5));
+        }
+        Ok(())
+    }
+}

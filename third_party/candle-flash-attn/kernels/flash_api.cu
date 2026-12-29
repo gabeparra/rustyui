@@ -10,8 +10,14 @@ void rustyui_splitkv_bf16_hdim128(Flash_fwd_params &params, cudaStream_t stream)
 
 void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
   // rustyui trims the build to the instantiations it runs (SDXL: fp16 head dim 64; LTX-2.3:
-  // bf16 head dims 64 and 128, split-KV when torch's heuristic splits), all non-causal; anything
-  // else is refused loudly.
+  // bf16 head dims 32, 64 and 128), all non-causal.
+  // Small positive-only SDXL batches can also split the keys, e.g. 384
+  // queries in 20 heads on a 4090. Use torch's non-paged tiles here.
+  if (!params.is_causal && params.block_table == nullptr && params.num_splits > 1 && !params.is_bf16) {
+      // The partial output buffer has a row stride of d_rounded.
+      if (params.d_rounded == 32) return run_mha_fwd_splitkv_dispatch<cutlass::half_t, 32, false>(params, stream);
+      if (params.d_rounded == 64) return run_mha_fwd_splitkv_dispatch<cutlass::half_t, 64, false>(params, stream);
+  }
   if (!params.is_causal && params.block_table == nullptr && params.num_splits > 1 && params.is_bf16) {
       if (params.d <= 32) return rustyui_splitkv_bf16_hdim32(params, stream);
       if (params.d <= 64) return rustyui_splitkv_bf16_hdim64(params, stream);

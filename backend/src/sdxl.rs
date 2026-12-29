@@ -22,11 +22,27 @@ pub struct Options {
     pub phased: bool,
     pub verify_resize: bool,
     pub half_final: bool,
+    pub cuda_graph: bool,
+    pub checkpoint_cache_mib: u32,
 }
 
 impl Options {
+    /// Replay changes how the same operations are submitted. Every other
+    /// policy change still starts with fresh model and node caches.
+    pub(crate) fn same_session(self, next: Self) -> bool {
+        Self { cuda_graph: next.cuda_graph, ..self } == next
+    }
+
     pub fn from_args(args: &[String]) -> Result<Self> {
         let has = |flag| args.iter().any(|a| a == flag);
+        let mut checkpoint_cache_mib = 0;
+        if let Some(i) = args.iter().position(|a| a == "--checkpoint-cache-mib") {
+            checkpoint_cache_mib = args
+                .get(i + 1)
+                .context("--checkpoint-cache-mib requires a size in MiB")?
+                .parse()
+                .context("--checkpoint-cache-mib requires a nonnegative integer")?;
+        }
         ensure!(
             !(has("--keep-unet") && (has("--park-unet") || has("--pin-unet"))),
             "--keep-unet conflicts with --park-unet and --pin-unet"
@@ -45,6 +61,8 @@ impl Options {
             phased: has("--phased"),
             verify_resize: has("--verify-resize"),
             half_final: has("--half-final"),
+            cuda_graph: has("--cuda-graph"),
+            checkpoint_cache_mib,
         })
     }
 
@@ -53,7 +71,12 @@ impl Options {
             None => Ok(self),
             Some(v) => {
                 ensure!(v.is_object(), "rustyui_sdxl must be an object");
-                serde_json::from_value(v.clone()).context("invalid rustyui_sdxl")
+                let requested: Self = serde_json::from_value(v.clone()).context("invalid rustyui_sdxl")?;
+                ensure!(
+                    requested.checkpoint_cache_mib <= self.checkpoint_cache_mib,
+                    "checkpoint_cache_mib exceeds the server's --checkpoint-cache-mib"
+                );
+                Ok(requested)
             }
         }
     }
@@ -140,6 +163,51 @@ pub fn last_uses(graph: &Graph, order: &[String]) -> HashMap<String, Vec<String>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_graph_replay_can_change_in_a_warm_session() {
+        let settings = Options { checkpoint_cache_mib: 7000, independent: true, ..Options::default() };
+        let graph = Options { cuda_graph: true, ..settings };
+        assert!(settings.same_session(graph));
+        assert!(graph.same_session(settings));
+        for other in [
+            Options { unet: UnetPolicy::Park, ..graph },
+            Options { half_final: true, ..graph },
+            Options { phased: true, ..graph },
+            Options { verify_resize: true, ..graph },
+            Options { independent: false, ..graph },
+            Options { checkpoint_cache_mib: 0, ..graph },
+        ] {
+            assert!(!settings.same_session(other));
+            assert!(!other.same_session(settings));
+        }
+    }
+
+    #[test]
+    fn graph_replay_is_opt_in() {
+        assert!(!Options::default().cuda_graph);
+        assert!(Options::from_args(&["--cuda-graph".into()]).unwrap().cuda_graph);
+        let options = Options::default();
+        assert!(options.request(&json!({"rustyui_sdxl":{"cuda_graph":true}})).unwrap().cuda_graph);
+        assert!(options.request(&json!({"rustyui_sdxl":{"cuda_graph":"yes"}})).is_err());
+    }
+
+    #[test]
+    fn request_cannot_raise_the_checkpoint_cache_limit() {
+        let defaults = Options::default();
+        assert_eq!(defaults.checkpoint_cache_mib, 0);
+        let options = Options::from_args(&["--cuda-graph".into(), "--checkpoint-cache-mib".into(), "7000".into()]).unwrap();
+        assert!(options.cuda_graph);
+        assert_eq!(options.checkpoint_cache_mib, 7000);
+        let request = json!({"rustyui_sdxl":{"cuda_graph":true,"checkpoint_cache_mib":4096}});
+        assert_eq!(options.request(&request).unwrap().checkpoint_cache_mib, 4096);
+        assert_eq!(options.request(&json!({"rustyui_sdxl":{}})).unwrap().checkpoint_cache_mib, 0);
+        assert_eq!(options.request(&json!({})).unwrap().checkpoint_cache_mib, 7000);
+        assert!(defaults.request(&request).is_err());
+        assert!(options.request(&json!({"rustyui_sdxl":{"checkpoint_cache_mib":7001}})).is_err());
+        assert!(Options::from_args(&["--checkpoint-cache-mib".into()]).is_err());
+        assert!(Options::from_args(&["--checkpoint-cache-mib".into(), "-1".into()]).is_err());
+    }
 
     #[test]
     fn request_is_scoped_and_strict() {

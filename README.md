@@ -456,13 +456,17 @@ still go through the existing resize path.
 | `--park-unet` | Keep one folded SDXL UNet in system RAM (about 5 GiB) and release the GPU weights for decode. The next sampler restores them. A different checkpoint or model LoRA stack replaces the copy. Classic hook loads bypass it. |
 | `--pin-unet` | Like parking, with asynchronous transfers for large weights. Allows up to 5 GiB of page-locked RAM when at least 21 GiB is available. Set `RUSTYUI_NO_PIN=1` to keep the copy pageable. |
 | `--independent` | Start each graph with a fresh sampling schedule. Reuse unchanged text conditioning as an ordered group. A second sampler in the same graph still sees the model on CUDA. Use this for separate prompts that should match separate launches on the same GPU. |
+| `--cuda-graph` | Capture the fixed-shape part of the SDXL denoiser and replay it on later steps. Keeps up to two shapes per resident UNet. Capture has an upfront cost. Plain batched guidance and positive-only sampling can use it. ControlNet, regional conditioning, split guidance, profiling and unsupported shapes use ordinary execution. |
+| `--checkpoint-cache-mib N` | Reserve up to N MiB of system RAM for raw SDXL checkpoint files across model changes. The default is zero. Files enter in order of use if they fit the remaining budget and leave at least 16 GiB of available host RAM. Other files stream as usual. |
 | `--verify-resize` | Compare the CUDA result with the CPU output bit for bit for 4096→1536 bilinear and 6144→2048 Lanczos square reductions of a single f32 RGB image. This adds work. |
 | `--half-final` | **Approximate.** Use f16 for a terminal 4× learned upscale of one 1536×1536 image, with f32 blending. Requires one SaveImage and an unshared path, optionally through ImageScale. Can change pixels and increase peak VRAM. |
 
 Choose one residency policy. To override the server flags for one `POST /prompt`, put
 `rustyui_sdxl` in `extra_data` alongside any `extra_pnginfo`. The object replaces the
 server defaults for that request. Omitted booleans are false and `unet` defaults to `auto`.
-Changing the policy starts a clean engine session so cached tensors cannot cross precision modes.
+Changing only `cuda_graph` keeps the model loaded. Switching replay off releases the
+captured graphs. Any other policy change starts a clean session so cached tensors
+cannot cross precision modes.
 
 ```json
 {
@@ -476,8 +480,23 @@ Changing the policy starts a clean engine session so cached tensors cannot cross
 ```
 
 `unet` accepts `auto`, `keep`, `park` or `pin`. The boolean fields are `phased`, `independent`,
-`verify_resize` and `half_final`. For per-request kernel timings start the server with
+`cuda_graph`, `verify_resize` and `half_final`. The integer `checkpoint_cache_mib` defaults to
+zero in a request override and cannot exceed the server's configured limit.
+For per-request kernel timings start the server with
 `RUSTYUI_PROFILE=1`. Synchronization adds overhead, so measure throughput separately.
+
+For a series of seeds, use the same worker and keep the settings unchanged. The worker
+already retains the active UNet when it fits. Changing the checkpoint or model LoRAs
+discards its CUDA graphs. The optional checkpoint cache holds the original bytes so that
+returning to a file can skip disk reads and apply the current LoRAs. For example, a
+7000 MiB budget fits one 6.5 GiB checkpoint. Load the one you return to most often first.
+Parking a patched UNet uses additional RAM.
+
+`POST /free` asks an idle worker to end its session. Wait for `loaded` to become false
+in `GET /rustyui/status` before measuring memory or queuing a fresh session. The idle
+timeout also releases the models, captured graphs and host checkpoint cache. The CUDA
+context can remain until the server exits. Linux may still have the files in its page
+cache, so a reload can be much quicker than reading the checkpoint from storage.
 
 ### Other commands
 

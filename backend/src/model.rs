@@ -22,6 +22,9 @@ pub struct File {
     /// the file again, to read weights from with pread (File::upload), and where each tensor's
     /// bytes are in it; None when the header could not be read that way (the mapping serves)
     direct: Option<(std::fs::File, HashMap<String, (u64, u64)>)>,
+    /// Optional raw bytes private to this engine. All LoRA folding still
+    /// happens after upload, using the current graph's stack.
+    cached: Option<memmap2::Mmap>,
 }
 
 /// RUSTYUI_MMAP_LOAD=1: weights go to the card from the memory-mapped file as before (the driver
@@ -66,8 +69,35 @@ fn cut_rows(offset: u64, len: usize, shape: &mut [usize], start: usize, n: usize
     Ok((offset + (start * row) as u64, n * row))
 }
 
+/// Read in file order while the render thread initializes its CUDA modules.
+/// Check for cancellation between reads, before exposing any of the bytes.
+fn read_checkpoint(file: &std::fs::File, dst: &mut [u8], prepare: impl FnOnce(), check: fn() -> Result<()>) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    const CHUNK: usize = 8 << 20;
+    std::thread::scope(|scope| {
+        let reader = std::thread::Builder::new().name("checkpoint".into()).spawn_scoped(scope, || -> Result<()> {
+            for (i, block) in dst.chunks_mut(CHUNK).enumerate() {
+                check()?;
+                file.read_exact_at(block, (i * CHUNK) as u64)?;
+            }
+            Ok(())
+        })?;
+        prepare();
+        reader.join().map_err(|_| std::io::Error::other("checkpoint read thread failed"))?
+    })
+}
+
+fn fits_checkpoint_cache(bytes: usize, remaining: usize, available: usize) -> bool {
+    const SPARE: usize = 16 << 30;
+    bytes != 0 && bytes <= remaining && bytes <= available.saturating_sub(SPARE)
+}
+
 impl File {
     pub fn open(path: &Path) -> Result<Rc<File>> {
+        Ok(Rc::new(Self::open_inner(path)?))
+    }
+
+    fn open_inner(path: &Path) -> Result<File> {
         let st = unsafe { MmapedSafetensors::new(path) }.with_context(|| format!("open {}", path.display()))?;
         let names = st.tensors().into_iter().map(|(n, _)| n).collect();
         let direct = std::fs::File::open(path).map_err(anyhow::Error::from).and_then(|f| Ok((byte_ranges(&f)?, f)));
@@ -78,7 +108,54 @@ impl File {
                 None
             }
         };
-        Ok(Rc::new(File { st, path: path.to_path_buf(), names, used: RefCell::new(HashSet::new()), direct }))
+        Ok(File { st, path: path.to_path_buf(), names, used: RefCell::new(HashSet::new()), direct, cached: None })
+    }
+
+    pub(crate) fn open_checkpoint(path: &Path, dev: &Device, remaining: usize) -> Result<Rc<File>> {
+        let mut file = Self::open_inner(path)?;
+        if let Err(error) = file.cache(dev, remaining) {
+            if error.is::<crate::progress::Interrupted>() {
+                return Err(error);
+            }
+            eprintln!("[engine] checkpoint cache unavailable, streaming from file: {error:#}");
+        }
+        Ok(Rc::new(file))
+    }
+
+    pub(crate) fn cached_bytes(&self) -> usize {
+        self.cached.as_ref().map_or(0, |p| p.len())
+    }
+
+    /// Hold the raw file, before any dtype conversions or LoRA patches.
+    /// A full cache leaves the remaining files on the normal staging path.
+    fn cache(&mut self, dev: &Device, remaining: usize) -> Result<()> {
+        let (Device::Cuda(device), Some((file, _))) = (dev, &self.direct) else { return Ok(()) };
+        if remaining == 0 || mmap_load() || !self.has("model.diffusion_model.input_blocks.0.0.weight") {
+            return Ok(());
+        }
+        let bytes = usize::try_from(file.metadata()?.len())?;
+        if !fits_checkpoint_cache(bytes, remaining, crate::ltx::mem_available()) {
+            return Ok(());
+        }
+        let start = std::time::Instant::now();
+        let mut data = memmap2::MmapMut::map_anon(bytes)?;
+        read_checkpoint(
+            file,
+            &mut data,
+            || {
+                if let Err(e) = crate::kernels::prepare_sdxl(device) {
+                    eprintln!("[engine] deferring kernel initialization: {e}");
+                }
+            },
+            crate::progress::check,
+        )?;
+        self.cached = Some(data.make_read_only()?);
+        eprintln!("[engine] cached {} MiB of checkpoint in {:.3}s", bytes >> 20, start.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    pub(crate) fn drop_cache(&mut self) {
+        self.cached = None;
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -129,7 +206,13 @@ impl File {
         if let Some((start, n)) = rows {
             (offset, len) = cut_rows(offset, len, &mut shape, start, n).with_context(|| format!("{}: {name}", self.path.display()))?;
         }
-        let src = crate::kernels::UploadSrc::File { file: f, offset, len };
+        let src = match &self.cached {
+            Some(data) => {
+                let part = data.get(usize::try_from(offset)?..).and_then(|b| b.get(..len)).context("tensor outside cached checkpoint")?;
+                crate::kernels::UploadSrc::Bytes(part)
+            }
+            None => crate::kernels::UploadSrc::File { file: f, offset, len },
+        };
         let t = crate::kernels::upload_from(src, dtype, &shape, dev).with_context(|| format!("{}: {name}", self.path.display()))?;
         Ok(Some(t))
     }
@@ -672,6 +755,18 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     #[test]
+    fn checkpoint_cache_obeys_both_limits() {
+        let spare = 16usize << 30;
+        let size = 6400usize << 20;
+        assert!(fits_checkpoint_cache(size, size, size + spare));
+        assert!(!fits_checkpoint_cache(size, size - 1, size + spare));
+        assert!(!fits_checkpoint_cache(size, size, size + spare - 1));
+        assert!(!fits_checkpoint_cache(size, 0, usize::MAX));
+        assert!(!fits_checkpoint_cache(usize::MAX, usize::MAX, usize::MAX));
+        assert!(!fits_checkpoint_cache(0, 0, 0));
+    }
+
+    #[test]
     fn parked_weights_preserve_views_and_absent_biases() -> Result<()> {
         let mut host = ParkedUnet::new(false);
         let t = Tensor::arange(0f32, 12f32, &Device::Cpu)?.reshape((3, 4))?.narrow(1, 1, 2)?.to_dtype(DType::F16)?;
@@ -698,6 +793,15 @@ mod tests {
         m.insert("bias".to_string(), Tensor::arange(0f32, 9.0, &cpu).unwrap().to_dtype(DType::BF16).unwrap());
         candle_core::safetensors::save(&m, &path).unwrap();
         let f = std::fs::File::open(&path).unwrap();
+        let mut snapshot = vec![0; f.metadata().unwrap().len() as usize];
+        let mut prepared = false;
+        read_checkpoint(&f, &mut snapshot, || prepared = true, || Ok(())).unwrap();
+        assert!(prepared);
+        assert_eq!(snapshot, std::fs::read(&path).unwrap());
+        let interrupted = read_checkpoint(&f, &mut snapshot, || (), || Err(crate::progress::Interrupted.into())).unwrap_err();
+        assert!(interrupted.is::<crate::progress::Interrupted>());
+        snapshot.push(0);
+        assert!(read_checkpoint(&f, &mut snapshot, || (), || Ok(())).is_err());
         let ranges = byte_ranges(&f).unwrap();
         let st = unsafe { MmapedSafetensors::new(&path) }.unwrap();
         assert_eq!(ranges.len(), 3);

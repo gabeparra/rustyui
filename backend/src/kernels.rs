@@ -9,6 +9,25 @@ const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/ops.ptx"));
 /// kernels/ck.cu: comfy_kitchen's own kernels, built with its flags
 const CK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/ck.ptx"));
 
+/// Populate the same per-device module tables the first SDXL prompt will
+/// use. Only the render thread calls CUDA, while reader threads fill RAM.
+pub(crate) fn prepare_sdxl(dev: &CudaDevice) -> Result<()> {
+    use candle_core::cuda_backend::kernels;
+    dev.get_or_load_custom_func("torch_timestep_embedding", "rustyui_ops", PTX)?;
+    for (function, module) in [
+        ("badd_f32", kernels::BINARY),
+        ("ucopy_f32", kernels::UNARY),
+        ("is_u32_f32", kernels::INDEXING),
+        ("cast_f16_f32", kernels::CAST),
+        ("sum_f32", kernels::REDUCE),
+        ("copy2d_f16", kernels::FILL),
+        ("affine_f32", kernels::AFFINE),
+    ] {
+        dev.get_or_load_func(function, &module)?;
+    }
+    Ok(())
+}
+
 fn suffix(dt: DType) -> Result<&'static str> {
     Ok(match dt {
         DType::F16 => "f16",
@@ -4292,6 +4311,38 @@ mod tests {
         let bias = Tensor::new(&[3f32, 7.], dev)?;
         let out = residual_planes(&skip, Some(&bias), &skip, None)?;
         assert_eq!(out.flatten_all()?.to_vec1::<f32>()?, [5., 3.]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_group_norm_preserves_sample_order() -> Result<()> {
+        let dev = candle_core::Device::new_cuda(0)?;
+        // Include partial tiles, a warp-sized group and long UNet/VAE planes.
+        // The reference computes statistics one value at a time.
+        for dt in [DType::F16, DType::BF16] {
+            for (c, hw) in [(64, 63), (128, 2047), (128, 2049), (320, 152 * 104), (128, 256 * 256)] {
+                let mut seed = 0xabcdeu32;
+                let mut make = |n| -> Result<Tensor> {
+                    let values: Vec<_> = (0..n)
+                        .map(|_| {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            (seed as i32) as f32 / 536870912.0
+                        })
+                        .collect();
+                    Tensor::from_vec(values, n, &dev)?.to_dtype(dt)
+                };
+                let x = make(c * hw)?.reshape((1, c, 1, hw))?;
+                let (weight, bias) = (make(c)?, make(c)?);
+                for silu in [false, true] {
+                    let expected = group_norm_one_pass(&x, &weight, &bias, 32, 1e-5, silu)?;
+                    let actual = group_norm(&x, &weight, &bias, 32, 1e-5, silu)?;
+                    let values = |t: Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+                    let equal = values(expected)?.iter().zip(values(actual)?).all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(equal, "{dt:?} channels={c} hw={hw} silu={silu}");
+                }
+            }
+        }
         Ok(())
     }
 

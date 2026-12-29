@@ -6,6 +6,8 @@ use crate::nn::{attention, nearest_to, Conv2d, GroupNorm, LayerNorm, Linear};
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Tensor};
 
+mod replay;
+
 pub(crate) struct ResBlock {
     in_norm: GroupNorm,
     in_conv: Conv2d,
@@ -300,6 +302,7 @@ pub struct Control {
 }
 
 pub struct Unet {
+    replay: replay::Cache,
     time1: Linear,
     time2: Linear,
     label1: Linear,
@@ -441,6 +444,7 @@ impl Unet {
         let time1 = lin(s, "time_embed.0")?;
         let model_channels = time1.w.dim(1)?;
         Ok(Unet {
+            replay: Default::default(),
             time1,
             time2: lin(s, "time_embed.2")?,
             label1: lin(s, "label_emb.0.0")?,
@@ -522,23 +526,37 @@ impl Unet {
         dev: &Device,
     ) -> Result<Tensor> {
         crate::profile::scope("unet");
-        let dt = x.dtype();
+        let emb = self.embedding(t, x.dtype(), y, dev)?;
+        self.forward_embedded(x, &emb, ctx, ctrl, couple)
+    }
+
+    fn embedding(&self, t: &[f32], dt: DType, y: &Tensor, dev: &Device) -> Result<Tensor> {
         // comfy's timestep_embedding runs on the card (CUDA's expf, cosf, sinf), then the model's dtype
         let temb = crate::kernels::torch_timestep_embedding(t, self.model_channels, dev)?.to_dtype(dt)?;
         let emb = self.time2.forward(&crate::kernels::torch_silu(&self.time1.forward(&temb)?)?)?;
         let emb = (emb + self.label2.forward(&crate::kernels::torch_silu(&self.label1.forward(y)?)?)?)?;
         // Every residual block projects the same activated time and label embedding.
-        let emb = crate::kernels::torch_silu(&emb)?;
+        Ok(crate::kernels::torch_silu(&emb)?)
+    }
+
+    fn forward_embedded(
+        &self,
+        x: &Tensor,
+        emb: &Tensor,
+        ctx: &Tensor,
+        ctrl: Option<&Control>,
+        couple: Option<&CoupleCall>,
+    ) -> Result<Tensor> {
         let mut hs = vec![];
         let mut h = x.clone();
         let (_, _, lh, lw) = x.dims4()?;
         // the patched blocks: input 4, 5, 7 and 8, output 0 to 5
         let patch = |on: bool| couple.filter(|_| on).map(|c| (c, (lh, lw)));
         for (id, blk) in self.input.iter().enumerate() {
-            h = Self::run_couple(blk, h, &emb, ctx, None, patch([4, 5, 7, 8].contains(&id)))?;
+            h = Self::run_couple(blk, h, emb, ctx, None, patch([4, 5, 7, 8].contains(&id)))?;
             hs.push(h.clone());
         }
-        h = Self::run(&self.middle, h, &emb, ctx, None)?;
+        h = Self::run(&self.middle, h, emb, ctx, None)?;
         let mut residuals: Vec<Tensor> = vec![];
         if let Some(c) = ctrl {
             h = (h + &c.middle)?;
@@ -552,7 +570,7 @@ impl Unet {
             }
             h = Tensor::cat(&[&h, &skip], 1)?;
             let out_shape = hs.last().map(|s| (s.dim(2).unwrap(), s.dim(3).unwrap()));
-            h = Self::run_couple(blk, h, &emb, ctx, out_shape, patch(id < 6))?;
+            h = Self::run_couple(blk, h, emb, ctx, out_shape, patch(id < 6))?;
         }
         let h = self.out_conv.forward(&self.out_norm.forward_silu(&h)?)?;
         Ok(h.to_dtype(DType::F32)?)

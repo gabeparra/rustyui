@@ -7,6 +7,7 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 #include <climits>
+#include <type_traits>
 
 template <typename T> __device__ __forceinline__ float to_f(T v);
 template <> __device__ __forceinline__ float to_f<float>(float v) { return v; }
@@ -65,9 +66,10 @@ struct Welford {
     float nf;
 };
 
+template <bool bounded = false>
 __device__ __forceinline__ Welford welford_reduce(Welford acc, float data) {
     long long new_n = acc.n + 1;
-    float new_nf = static_cast<float>(new_n);
+    float new_nf = bounded ? acc.nf + 1.f : static_cast<float>(new_n);
     float delta = data - acc.mean;
     float new_mean = acc.mean + delta / new_nf;
     float new_delta = data - new_mean;
@@ -104,14 +106,35 @@ __device__ __forceinline__ Welford welford_warp(Welford v) {
 // fused multiply-add: checked on SDXL's fp16 GroupNorms, where an FMA there moves a few hundred
 // values); y = a * x + b, fused, rounded. silu != 0 also applies SiLU to the
 // rounded result, as the separate PyTorch kernel would.
-template <typename T> __device__ __forceinline__ void group_norm_moments(const T *x, float *stats, int C, long HW, int G, float eps) {
+template <typename T, bool prefetch = false>
+__device__ __forceinline__ void group_norm_moments(const T *x, float *stats, int C, long HW, int G, float eps) {
     __shared__ Welford shared[32];
     const int row = blockIdx.x, n = row / G, g = row % G, cpg = C / G;
     const long base = ((long)n * C + (long)g * cpg) * HW;
     const long len = (long)cpg * HW;
     const int tid = threadIdx.x, lid = tid % 32, wid = tid / 32;
     Welford val = {0.f, 0.f, 0, 0.f};
-    for (long j = tid; j < len; j += blockDim.x) val = welford_reduce(val, to_f<T>(x[base + j]));
+    // One block per group leaves too few resident warps to hide the latency
+    // of a load at every iteration. Fetch several rounds before consuming
+    // them in the original order, including the same per-thread divisions.
+    constexpr int rounds = std::is_same_v<T, __nv_bfloat16> ? 32 : 16;
+    if (prefetch && sizeof(T) == 2 && blockDim.x == 512 && len <= INT_MAX - rounds * 512) {
+        // At most 2^22 samples per thread, so each successive count is
+        // exactly representable in float. Keep the 64-bit base offset.
+        const T *start = x + base;
+        const int count = (int)len;
+        int i = tid;
+        for (; i + (rounds - 1) * 512 < count; i += rounds * 512) {
+            float tile[rounds];
+#pragma unroll
+            for (int k = 0; k < rounds; ++k) tile[k] = to_f<T>(start[i + k * 512]);
+#pragma unroll
+            for (int k = 0; k < rounds; ++k) val = welford_reduce<true>(val, tile[k]);
+        }
+        for (; i < count; i += 512) val = welford_reduce<true>(val, to_f<T>(start[i]));
+    } else {
+        for (long j = tid; j < len; j += blockDim.x) val = welford_reduce(val, to_f<T>(x[base + j]));
+    }
     if (blockDim.x <= 32) {
         val = welford_warp(val);
     } else {
@@ -162,7 +185,7 @@ __device__ void group_norm(const T *x, T *y, const T *gamma, const T *beta, int 
 // (n, channel) plane, eight values a thread.
 template <typename T> __device__ void group_norm_stats(const T *x, float *stats, int C, long HW, int G, float eps) {
     __shared__ float st[2];
-    group_norm_moments<T>(x, st, C, HW, G, eps);
+    group_norm_moments<T, true>(x, st, C, HW, G, eps);
     if (threadIdx.x == 0) {
         stats[2 * blockIdx.x] = st[0];
         stats[2 * blockIdx.x + 1] = st[1];

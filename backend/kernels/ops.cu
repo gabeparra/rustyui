@@ -220,7 +220,7 @@ __device__ void group_norm_apply(const T *x, T *y, const T *gamma, const T *beta
 // aligned for groups of four half values. The Rust launcher checks HW,
 // start offsets and channels before choosing these two kernels.
 extern "C" __global__ void group_norm_tokens_f16(const __half *x, __half *y, const __half *gamma,
-                                                const __half *beta, const float *stats, int C, int HW, int G) {
+                                                const __half *beta, const float *stats, int C, int HW, int G, int silu) {
     __shared__ __align__(8) __half tile[32][132];
     const int channel = blockIdx.y * 32, first = blockIdx.x * 128, batch = blockIdx.z;
     const int tx = threadIdx.x, ty = threadIdx.y, pos = first + tx * 4;
@@ -232,7 +232,7 @@ extern "C" __global__ void group_norm_tokens_f16(const __half *x, __half *y, con
             const float mean = stats[2 * row], rstd = stats[2 * row + 1];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                tile[i][tx * 4 + j] = group_norm_value(v.v[j], mean, rstd, to_f(gamma[c]), to_f(beta[c]), 0);
+                tile[i][tx * 4 + j] = group_norm_value(v.v[j], mean, rstd, to_f(gamma[c]), to_f(beta[c]), silu);
             }
         }
     }
@@ -2079,6 +2079,80 @@ extern "C" __global__ void sdxl_lanczos_y(const uint8_t* tmp, const uint32_t* ax
     dst[i] = __fdiv_rn((float)sdxl_clip8(s), 255.f);
 }
 
+// A convolution's NHWC output (B, HW, C) + bias, then + e (a value per (n, channel)) or the biased skip, each sum rounded, as planes
+extern "C" __global__ void nhwc_to_planes_f16(const __half *t, const __half *bias, const __half *e, const __half *skip, const __half *sb,
+                                              __half *out, int C, int HW, int has_e, int has_skip, int has_sb) {
+    __shared__ __align__(8) __half tile[32][132];
+    const int channel = blockIdx.y * 32, first = blockIdx.x * 128, batch = blockIdx.z;
+    const int tx = threadIdx.x, ty = threadIdx.y, pos = first + tx * 4;
+#pragma unroll
+    for (int j = ty; j < 128; j += 8) {
+        if (first + j < HW) tile[tx][j] = t[((long)batch * HW + first + j) * C + channel + tx];
+    }
+    __syncthreads();
+    if (pos >= HW) return;
+#pragma unroll
+    for (int i = ty; i < 32; i += 8) {
+        const int c = channel + i;
+        const long p = (long)batch * C + c, at = p * HW + pos;
+        const float b = to_f(bias[c]), ev = has_e ? to_f(e[p]) : 0.f, s = has_sb ? to_f(sb[c]) : 0.f;
+        auto v = vload(&tile[i][tx * 4]);
+        Vec4<__half> r;
+        if (has_skip) r = vload(skip + at);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __half z = from_f<__half>(to_f(v.v[j]) + b);
+            if (has_e) z = from_f<__half>(to_f(z) + ev);
+            if (has_skip) {
+                __half k = r.v[j];
+                if (has_sb) k = from_f<__half>(to_f(k) + s);
+                z = from_f<__half>(to_f(k) + to_f(z));
+            }
+            v.v[j] = z;
+        }
+        vstore(out + at, v);
+    }
+}
+
+// Transpose NCHW to NHWC, duplicating pixels as nearest_to would for 2x.
+// One warp reads a contiguous row of pixels, then writes contiguous channels.
+extern "C" __global__ void expand_tokens_f16(const __half *x, __half *out,
+                                               int C, int H, int W) {
+    __shared__ __half tile[32][34];
+    const int base = blockIdx.y * 32, start = blockIdx.x * 32, batch = blockIdx.z;
+    const int tx = threadIdx.x, ty = threadIdx.y, hw = H * W;
+#pragma unroll
+    for (int i = ty; i < 32; i += 8) {
+        if (start + tx < hw) tile[i][tx] = x[((long)batch * C + base + i) * hw + start + tx];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = ty; i < 32; i += 8) {
+        int pos = start + i;
+        if (pos < hw) {
+            const __half value = tile[tx][i];
+            const long pixel = (long)batch * hw * 4 + 2L * (pos + (pos / W) * W);
+            __half *y = out + pixel * C + base + tx;
+            y[0] = value;
+            y[C] = value;
+            y[(long) W * 2 * C] = value;
+            y[((long) W * 2 + 1) * C] = value;
+        }
+    }
+}
+
+// Compare the raw convolution outputs before bias or activation. The
+// comparison includes signed zeros and NaN payloads.
+extern "C" __global__ void compare_f16_bits(const __half *a, const __half *b, unsigned *different, unsigned n) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && __half_as_ushort(a[i]) != __half_as_ushort(b[i])) atomicOr(different, 1u);
+}
+
+extern "C" __global__ void compare_f32_bits(const float *a, const float *b, unsigned *different, unsigned n) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && __float_as_uint(a[i]) != __float_as_uint(b[i])) atomicOr(different, 1u);
+}
+
 // The convolution output is private. Apply the bias and activation in place,
 // preserving the two separately rounded f32 operations of the reference.
 extern "C" __global__ void esrgan_bias_leaky(float *x, const float *bias, int hw) {
@@ -2110,4 +2184,33 @@ extern "C" __global__ void esrgan_store(float *dst, const float *conv, const flo
         dst[outer_offset + p] = result;
     }
     dst[p] = result;
+}
+
+// 512 input pixels per tile, with 32 pixels of overlap, upscaled by 4.
+// One CTA row per channel. Each launch processes a single tile, in order.
+// Adjacent 128-pixel feather ramps have integer numerators adding to 129.
+// No tile in a supported grid is smaller than two ramps on either axis.
+__device__ __forceinline__ int esrgan_gain(int x, int n) {
+    return min(128, min(x + 1, n - x));
+}
+
+extern "C" __global__ void esrgan_feather(float *dst, const float *src, int top, int left, int h, int w, int edge) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= w) return;
+    int y = blockIdx.y, c = blockIdx.z;
+    int i = (c * edge + top + y) * edge + left + x;
+    int gy = esrgan_gain(y, h), gx = esrgan_gain(x, w);
+    float term = __fmul_rn(src[(c * h + y) * w + x], (gy * gx) * (1.f / 16384.f));
+    float value = __fadd_rn(dst[i], term);
+
+    // Delay division at a right or bottom overlap until all its tiles have
+    // contributed. On the last tile of a pair, the left/top edge includes
+    // both ramps. This also accounts for all four terms at a crossing.
+    if ((left + w == edge || x < 1920) && (top + h == edge || y < 1920)) {
+        int sum_y = top && y < 128 ? 129 : gy;
+        int sum_x = left && x < 128 ? 129 : gx;
+        float divisor = (sum_y * sum_x) * (1.f / 16384.f);
+        value = fminf(1.f, fmaxf(0.f, __fdiv_rn(value, divisor)));
+    }
+    dst[i] = value;
 }

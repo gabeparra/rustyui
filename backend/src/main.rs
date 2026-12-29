@@ -801,6 +801,6 @@ fn main() -> Result<()> {
             println!("first {:?}\nsum {sum:.9}", &v[..8.min(v.len())]);
             Ok(())
         }
-        _ => bail!("usage: rustyui-backend serve [--listen ADDR] [--idle S] [--exit-idle S] [--models DIR] [--out DIR] [--frontend DIR] [--prefix NAME] [--mirror HOST:DIR] [--writer GGUF] [--no-video] | write IDEA --model GGUF | run GRAPH.json --out DIR | from-png IMG.png --out DIR | compare A.png B.png | tokens TEXT\nSDXL run, from-png and serve: [--keep-unet | --park-unet | --pin-unet] [--phased] [--independent] [--cuda-graph] [--checkpoint-cache-mib MiB] [--checkpoint-prefetch N] [--verify-resize] [--half-final (approximate)]"),
+        _ => bail!("usage: rustyui-backend serve [--listen ADDR] [--idle S] [--exit-idle S] [--models DIR] [--out DIR] [--frontend DIR] [--prefix NAME] [--mirror HOST:DIR] [--writer GGUF] [--no-video] | write IDEA --model GGUF | run GRAPH.json --out DIR | from-png IMG.png --out DIR | compare A.png B.png | tokens TEXT\nSDXL run, from-png and serve: [--keep-unet | --park-unet | --pin-unet] [--phased] [--independent] [--cuda-graph] [--checkpoint-cache-mib MiB] [--checkpoint-prefetch N] [--verify-resize] [--tuned-unet] [--fused-geglu] [--tuned-esrgan] [--half-final (approximate)]"),
     }
 }

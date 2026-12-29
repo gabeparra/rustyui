@@ -30,6 +30,9 @@ const CK_PTX: Fatbin = Fatbin(include_bytes!(concat!(env!("OUT_DIR"), "/ck.fatbi
 
 include!("../sdxl_modules.rs");
 
+#[cfg(feature = "fused-geglu")]
+pub(crate) mod projection;
+
 /// Keep module loading lazy. Other GPUs, different host/target PTX and
 /// driver load failures all keep the ordinary PTX path.
 #[cfg(feature = "precompile-sdxl")]
@@ -218,9 +221,7 @@ impl CustomOp3 for GroupNormOp {
                     unsafe { k.launch(cfg) }.w()?;
                     let mut k = apply_f.builder();
                     k.arg(&xs).arg(&out).arg(&gs).arg(&bs).arg(&stats).arg(&ci).arg(&hwi).arg(&gi);
-                    if !matches!(self.mode, GroupNormMode::Tokens(_)) {
-                        k.arg(&silu);
-                    }
+                    k.arg(&silu);
                     unsafe { k.launch(apply_cfg) }.w()?;
                     CudaStorage::wrap_cuda_slice(out, dev.clone())
                 }};
@@ -360,7 +361,7 @@ pub fn group_norm(x: &Tensor, gamma: &Tensor, beta: &Tensor, groups: usize, eps:
     x.contiguous()?.apply_op3_no_bwd(gamma, beta, &GroupNormOp { groups, eps: eps as f32, silu, mode: GroupNormMode::Planes })
 }
 
-pub(crate) fn group_norm_tokens(x: &Tensor, gamma: &Tensor, beta: &Tensor, groups: usize, eps: f64) -> Result<Option<Tensor>> {
+pub(crate) fn group_norm_tokens(x: &Tensor, gamma: &Tensor, beta: &Tensor, groups: usize, eps: f64, silu: bool) -> Result<Option<Tensor>> {
     let (batch, c, h, w) = x.dims4()?;
     let Some(tile) = token_tile(x.dtype(), batch, c, h * w, x.layout().start_offset()) else {
         return Ok(None);
@@ -375,7 +376,7 @@ pub(crate) fn group_norm_tokens(x: &Tensor, gamma: &Tensor, beta: &Tensor, group
     {
         return Ok(None);
     }
-    let op = GroupNormOp { groups, eps: eps as f32, silu: false, mode: GroupNormMode::Tokens(tile) };
+    let op = GroupNormOp { groups, eps: eps as f32, silu, mode: GroupNormMode::Tokens(tile) };
     x.apply_op3_no_bwd(gamma, beta, &op).map(Some)
 }
 
@@ -2510,6 +2511,7 @@ pub fn guide_attention(
 // does the same, so the kernel, and with it every rounding, is torch's.
 
 extern "C" {
+    fn rustyui_tuned_device() -> i32;
     fn rustyui_conv(
         stream: *mut std::ffi::c_void,
         op: i32,
@@ -2545,14 +2547,14 @@ pub fn cudnn_conv_plans() -> String {
 /// broadcast add in the output's dtype): x (N, C, [D,] H, W), w (O, C / groups, [kd,] kh, kw), bf16,
 /// f16 or f32, both made contiguous as torch makes them; the output contiguous.
 pub fn cudnn_conv(x: &Tensor, w: &Tensor, padding: &[usize], stride: &[usize], dilation: &[usize]) -> Result<Tensor> {
-    conv_impl(x, w, padding, stride, dilation, None, false)
+    conv_impl(x, w, padding, stride, dilation, None, ConvPath::Standard)
 }
 
 /// cudnn_conv as torch runs it on a channels-last input (cudnn_conv_suggest_memory_format: the
 /// input, the weight and the output all channels-last, on cuDNN's NHWC engines, which round
 /// otherwise). The output is the same NCHW tensor, a view of NHWC memory.
 pub fn cudnn_conv_nhwc(x: &Tensor, w: &Tensor, padding: &[usize], stride: &[usize], dilation: &[usize]) -> Result<Tensor> {
-    conv_impl(x, w, padding, stride, dilation, None, true)
+    conv_impl(x, w, padding, stride, dilation, None, ConvPath::ChannelsLast)
 }
 
 /// torch's cuDNN transposed convolution (cudnn_convolution_transpose: cuDNN's backward-data
@@ -2568,7 +2570,7 @@ pub fn cudnn_conv_transpose(
     output_padding: &[usize],
     groups: usize,
 ) -> Result<Tensor> {
-    conv_impl(x, w, padding, stride, dilation, Some((output_padding, groups)), false)
+    conv_impl(x, w, padding, stride, dilation, Some((output_padding, groups)), ConvPath::Standard)
 }
 
 /// cudnn_conv_transpose on a channels-last input, as cudnn_conv_nhwc
@@ -2581,7 +2583,63 @@ pub fn cudnn_conv_transpose_nhwc(
     output_padding: &[usize],
     groups: usize,
 ) -> Result<Tensor> {
-    conv_impl(x, w, padding, stride, dilation, Some((output_padding, groups)), true)
+    conv_impl(x, w, padding, stride, dilation, Some((output_padding, groups)), ConvPath::ChannelsLast)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConvPath {
+    Standard,
+    ChannelsLast,
+    EsrganDense,
+    Unet { up: bool },
+}
+
+pub(crate) fn tuned_device(device: &candle_core::Device) -> bool {
+    let candle_core::Device::Cuda(cuda) = device else { return false };
+    // The runtime check reads the current device on this thread. A failed
+    // bind or an unqualified cuDNN stack keeps the standard operations.
+    cuda.cuda_stream().context().bind_to_thread().is_ok() && unsafe { rustyui_tuned_device() == 1 }
+}
+
+pub(crate) fn esrgan_dense_conv(x: &Tensor, w: &Tensor) -> Result<Option<Tensor>> {
+    try_conv(x, w, &[1; 2], &[1; 2], &[1; 2], None, ConvPath::EsrganDense)
+}
+
+/// Compare contiguous activations on the GPU, including signed zeros and NaN payloads.
+pub(crate) fn same_bits(a: &Tensor, b: &Tensor) -> Result<bool> {
+    if a.dims() != b.dims() || a.dtype() != b.dtype() || !a.device().same_device(b.device()) {
+        return Ok(false);
+    }
+    let n = u32::try_from(a.elem_count())?;
+    if n == 0 {
+        return Ok(true);
+    }
+    let dev = cuda_dev(a)?;
+    let stream = dev.cuda_stream();
+    let (ag, al) = a.storage_and_layout();
+    let (bg, bl) = b.storage_and_layout();
+    let mut flag = stream.alloc_zeros::<u32>(1).w()?;
+    macro_rules! compare {
+        ($ty:ty, $kernel:literal) => {{
+            let av = on_gpu(&ag)?.as_cuda_slice::<$ty>()?.slice(contiguous(al, "reference")?..);
+            let bv = on_gpu(&bg)?.as_cuda_slice::<$ty>()?.slice(contiguous(bl, "candidate")?..);
+            let f = dev.get_or_load_custom_func($kernel, "rustyui_ops", PTX)?;
+            let mut k = f.builder();
+            k.arg(&av).arg(&bv).arg(&mut flag).arg(&n);
+            // The two contiguous inputs cover n elements. Only the private
+            // flag is written, using an atomic on this stream.
+            unsafe { k.launch(LaunchConfig::for_num_elems(n)) }.w()?;
+        }};
+    }
+    match a.dtype() {
+        DType::F32 => compare!(f32, "compare_f32_bits"),
+        DType::F16 => compare!(half::f16, "compare_f16_bits"),
+        other => candle_core::bail!("unsupported activation type {other:?}"),
+    }
+    let mut value = [0_u32];
+    stream.memcpy_dtoh(&flag, &mut value[..]).w()?;
+    stream.synchronize().w()?;
+    Ok(value[0] == 0)
 }
 
 fn conv_impl(
@@ -2591,8 +2649,52 @@ fn conv_impl(
     stride: &[usize],
     dilation: &[usize],
     transpose: Option<(&[usize], usize)>,
-    channels_last: bool,
+    path: ConvPath,
 ) -> Result<Tensor> {
+    try_conv(x, w, padding, stride, dilation, transpose, path)?.ok_or_else(|| candle_core::Error::Msg("missing cuDNN plan".into()))
+}
+
+/// Both inputs and the output already have channels contiguous. The two
+/// permutes supply logical dimensions to cuDNN without moving the data.
+pub(crate) fn unet_convolution(x: &Tensor, h: usize, width: usize, w: &Tensor, up: bool) -> Result<Option<Tensor>> {
+    let (n, hw, ci) = x.dims3()?;
+    let (co, kh, kw, wi) = w.dims4()?;
+    if h.checked_mul(width) != Some(hw)
+        || wi != ci
+        || (kh, kw) != (3, 3)
+        || x.dtype() != DType::F16
+        || w.dtype() != DType::F16
+        || !x.device().same_device(w.device())
+        || n == 0
+        || co == 0
+        || ci == 0
+        || hw == 0
+        || n.checked_mul(hw).and_then(|z| z.checked_mul(co)).is_none()
+    {
+        candle_core::bail!("invalid UNet convolution {:?}, {:?}", x.dims(), w.dims());
+    }
+    let x = x.reshape((n, h, width, ci))?.permute((0, 3, 1, 2))?;
+    let w = w.permute((0, 3, 1, 2))?;
+    let result = try_conv(&x, &w, &[1; 2], &[1; 2], &[1; 2], None, ConvPath::Unet { up })?;
+    result.map(|y| y.permute((0, 2, 3, 1))?.reshape((n, hw, co))).transpose()
+}
+
+fn try_conv(
+    x: &Tensor,
+    w: &Tensor,
+    padding: &[usize],
+    stride: &[usize],
+    dilation: &[usize],
+    transpose: Option<(&[usize], usize)>,
+    path: ConvPath,
+) -> Result<Option<Tensor>> {
+    let channels_last = matches!(path, ConvPath::ChannelsLast | ConvPath::Unet { .. });
+    let op = match path {
+        ConvPath::EsrganDense => 2,
+        ConvPath::Unet { up: false } => 3,
+        ConvPath::Unet { up: true } => 4,
+        _ => 0,
+    };
     let nd = x.rank();
     if !(nd == 4 || nd == 5) || w.rank() != nd || x.dtype() != w.dtype() {
         candle_core::bail!("cudnn_conv: x {:?} {:?}, w {:?} {:?}", x.dims(), x.dtype(), w.dims(), w.dtype());
@@ -2668,7 +2770,7 @@ fn conv_impl(
                     if transpose.is_none() {
                         rustyui_conv(
                             stream.cu_stream() as *mut _,
-                            0,
+                            op,
                             $code,
                             channels_last as i32,
                             nd as i32,
@@ -2711,6 +2813,9 @@ fn conv_impl(
                         )
                     }
                 };
+                if r == 1 && matches!(path, ConvPath::Unet { .. } | ConvPath::EsrganDense) {
+                    return Ok(None);
+                }
                 if r != 0 {
                     let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy().to_string();
                     candle_core::bail!("cudnn_conv: {msg}");
@@ -2730,12 +2835,95 @@ fn conv_impl(
             }
         }};
     }
-    Ok(match x.dtype() {
+    Ok(Some(match x.dtype() {
         DType::BF16 => run!(half::bf16, 0),
         DType::F16 => run!(half::f16, 1),
         DType::F32 => run!(f32, 2),
         other => candle_core::bail!("cudnn_conv: {other:?}"),
-    })
+    }))
+}
+
+/// What a ResBlock adds to a convolution after its bias
+pub(crate) enum After<'a> {
+    Bias,
+    /// one value for each (n, channel)
+    Embedding(&'a Tensor),
+    /// the skip (N, C, H, W) and the bias of its own projection
+    Skip(&'a Tensor, Option<&'a Tensor>),
+}
+
+/// A convolution's NHWC output y (N, H*W, C) as planes, with the bias and what follows it added in
+/// the same pass, each sum rounded as add_planes and residual_planes round it
+pub(crate) fn nhwc_to_planes(y: &Tensor, h: usize, w: usize, bias: &Tensor, after: &After) -> Result<Option<Tensor>> {
+    let (n, hw, c) = y.dims3()?;
+    let Some(cfg) = token_tile(y.dtype(), n, c, hw, y.layout().start_offset()) else { return Ok(None) };
+    let (e, skip, skip_bias) = match after {
+        After::Embedding(e) => (*e, None, None),
+        After::Bias => (bias, None, None),
+        After::Skip(s, b) => (bias, Some(*s), *b),
+    };
+    let fits = |t: &Tensor, len: usize| {
+        t.device().same_device(y.device()) && t.dtype() == DType::F16 && t.is_contiguous() && t.elem_count() == len
+    };
+    if h.checked_mul(w) != Some(hw)
+        || !fits(bias, c)
+        || (matches!(after, After::Embedding(_)) && !fits(e, n * c))
+        || !skip.is_none_or(|s| s.dims() == [n, c, h, w] && fits(s, n * c * hw) && s.layout().start_offset().is_multiple_of(4))
+        || !skip_bias.is_none_or(|b| fits(b, c))
+    {
+        return Ok(None);
+    }
+    let dev = cuda_dev(y)?;
+    let (st, sbt) = (skip.unwrap_or(y), skip_bias.unwrap_or(bias));
+    let (yg, yl) = y.storage_and_layout();
+    let (bg, bl) = bias.storage_and_layout();
+    let (eg, el) = e.storage_and_layout();
+    let (sg, sl) = st.storage_and_layout();
+    let (pg, pl) = sbt.storage_and_layout();
+    let yv = on_gpu(&yg)?.as_cuda_slice::<half::f16>()?.slice(contiguous(yl, "y")?..);
+    let bv = on_gpu(&bg)?.as_cuda_slice::<half::f16>()?.slice(bl.start_offset()..);
+    let ev = on_gpu(&eg)?.as_cuda_slice::<half::f16>()?.slice(el.start_offset()..);
+    let sv = on_gpu(&sg)?.as_cuda_slice::<half::f16>()?.slice(sl.start_offset()..);
+    let pv = on_gpu(&pg)?.as_cuda_slice::<half::f16>()?.slice(pl.start_offset()..);
+    let out = unsafe { dev.alloc::<half::f16>(n * c * hw)? };
+    let (ci, hwi) = (c as i32, hw as i32);
+    let (has_e, has_skip, has_sb) = (matches!(after, After::Embedding(_)) as i32, skip.is_some() as i32, skip_bias.is_some() as i32);
+    let f = dev.get_or_load_custom_func("nhwc_to_planes_f16", "rustyui_ops", PTX)?;
+    let mut k = f.builder();
+    k.arg(&yv).arg(&bv).arg(&ev).arg(&sv).arg(&pv).arg(&out).arg(&ci).arg(&hwi).arg(&has_e).arg(&has_skip).arg(&has_sb);
+    // The tiles cover every channel and position once.
+    unsafe { k.launch(cfg) }.w()?;
+    Ok(Some(wrap(CudaStorage::wrap_cuda_slice(out, dev.clone()), (n, c, h, w))))
+}
+
+/// Transpose the planes, fusing exact 2x interpolation.
+pub(crate) fn expand_tokens(x: &Tensor) -> Result<Tensor> {
+    let (b, c, h, w) = x.dims4()?;
+    let hw = h * w;
+    if !x.is_contiguous()
+        || x.dtype() != DType::F16
+        || c == 0
+        || !c.is_multiple_of(32)
+        || hw == 0
+        || b == 0
+        || b.saturating_mul(c) > MAX_GRID_Y
+        || hw > i32::MAX as usize / 4
+    {
+        candle_core::bail!("bad resample input {:?}", x.dims());
+    }
+    let dev = cuda_dev(x)?;
+    let (xg, xl) = x.storage_and_layout();
+    let xv = on_gpu(&xg)?.as_cuda_slice::<half::f16>()?.slice(contiguous(xl, "x")?..);
+    let func = dev.get_or_load_custom_func("expand_tokens_f16", "rustyui_ops", PTX)?;
+    let cfg = LaunchConfig { grid_dim: (hw.div_ceil(32) as u32, (c / 32) as u32, b as u32), block_dim: (32, 8, 1), shared_mem_bytes: 0 };
+    let ohw = hw * 4;
+    let out = unsafe { dev.alloc::<half::f16>(b * ohw * c)? };
+    let (ci, hi, wi) = (c as i32, h as i32, w as i32);
+    let mut launch = func.builder();
+    launch.arg(&xv).arg(&out).arg(&ci).arg(&hi).arg(&wi);
+    // Blocks cover 32 input positions and 32 channels. Each value is stored once per output.
+    unsafe { launch.launch(cfg) }.w()?;
+    Ok(wrap(CudaStorage::wrap_cuda_slice(out, dev.clone()), (b, ohw, c)))
 }
 
 /// The LTX VAE's per-channel statistics on a bf16 latent (N, C, ...), torch's rounding:
@@ -4578,12 +4766,12 @@ mod tests {
             let (weight, bias) = (make(c, 13)?, make(c, 17)?);
             let norm = group_norm(&x, &weight, &bias, 32, 1e-6, false)?;
             let expected = norm.reshape((batch, c, h * w))?.transpose(1, 2)?.contiguous()?;
-            let tokens = group_norm_tokens(&x, &weight, &bias, 32, 1e-6)?.unwrap();
+            let tokens = group_norm_tokens(&x, &weight, &bias, 32, 1e-6, false)?.unwrap();
             assert_eq!(tokens.dims(), expected.dims());
             assert!(bits(expected)? == bits(tokens.clone())?);
             assert!(bits(tokens_to_planes(&tokens, h, w, None)?)? == bits(norm.clone())?);
             assert!(bits(tokens_to_planes(&tokens, h, w, Some(&x))?)? == bits((&norm + &x)?)?);
-            assert!(group_norm_tokens(&part(1)?, &weight, &bias, 32, 1e-6)?.is_none());
+            assert!(group_norm_tokens(&part(1)?, &weight, &bias, 32, 1e-6, false)?.is_none());
         }
         Ok(())
     }
@@ -4905,6 +5093,49 @@ impl candle_core::InplaceOp3 for EsrganStore {
         let mut k = f.builder();
         k.arg(&mut dv).arg(&sv).arg(&bv).arg(&hw).arg(&residual).arg(&offset);
         // The prefix and optional tail are disjoint, each with c*h*w elements.
+        unsafe { k.launch(cfg) }.w()?;
+        Ok(())
+    }
+}
+
+/// Add a clamped 4x ESRGAN tile into its private canvas, completing
+/// normalization for the pixels whose final contributor this is.
+pub(crate) struct FeatherTile {
+    pub top: usize,
+    pub left: usize,
+}
+
+impl candle_core::InplaceOp2 for FeatherTile {
+    fn name(&self) -> &'static str {
+        "esrgan-feather"
+    }
+
+    fn cpu_fwd(&self, _: &mut candle_core::CpuStorage, _: &Layout, _: &candle_core::CpuStorage, _: &Layout) -> Result<()> {
+        candle_core::bail!("esrgan-feather requires CUDA")
+    }
+
+    fn cuda_fwd(&self, dst: &mut CudaStorage, dl: &Layout, src: &CudaStorage, sl: &Layout) -> Result<()> {
+        let (batch, channels, h, w) = sl.shape().dims4()?;
+        let edge = dl.shape().dim(2)?;
+        let valid_axis = |pos: usize, n: usize| pos.is_multiple_of(1920) && pos < edge && n >= 256 && n == (edge - pos).min(2048);
+        if (batch, channels) != (1, 3)
+            || !matches!(edge, 4096 | 6144)
+            || dl.shape().dims() != [1, 3, edge, edge]
+            || !valid_axis(self.top, h)
+            || !valid_axis(self.left, w)
+        {
+            candle_core::bail!("invalid ESRGAN feather tile or canvas")
+        }
+        let f = dst.device().get_or_load_custom_func("esrgan_feather", "rustyui_ops", PTX)?;
+        let mut canvas = dst.as_cuda_slice_mut::<f32>()?.slice_mut(contiguous(dl, "canvas")?..);
+        let pixels = src.as_cuda_slice::<f32>()?.slice(contiguous(sl, "tile")?..);
+        let cfg = LaunchConfig { grid_dim: (w.div_ceil(128) as u32, h as u32, 3), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let (top, left, h, w, edge) = (self.top as i32, self.left as i32, h as i32, w as i32, edge as i32);
+        let mut k = f.builder();
+        k.arg(&mut canvas).arg(&pixels).arg(&top).arg(&left).arg(&h).arg(&w).arg(&edge);
+        // Each launch writes a disjoint set of pixels within its tile.
+        // 3 * 6144^2 fits a signed device index. Overlapping tiles run
+        // serially on the destination stream, in the original row order.
         unsafe { k.launch(cfg) }.w()?;
         Ok(())
     }

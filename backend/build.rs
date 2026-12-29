@@ -51,6 +51,19 @@ fn lib_dir(root: &str) -> String {
 }
 
 fn main() {
+    #[cfg(feature = "fused-geglu")]
+    {
+        println!("cargo:rerun-if-changed=kernels/sdxl_geglu.py");
+        let python = env_dir("RUSTYUI_TRITON_PYTHON").unwrap_or_else(|| "python3".into());
+        let folder = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let status = std::process::Command::new(&python)
+            .args(["-IB", "kernels/sdxl_geglu.py"])
+            .arg(&folder)
+            .env("TRITON_CACHE_DIR", folder.join("triton"))
+            .status()
+            .expect("could not launch the GEGLU compiler");
+        assert!(status.success(), "fused-geglu needs a Python with Triton 3.6.0 (RUSTYUI_TRITON_PYTHON)");
+    }
     let cuda = cuda_root();
     let cuda_lib = lib_dir(&cuda);
     let cxx = env_dir("RUSTYUI_HOST_CXX").unwrap_or_else(|| {

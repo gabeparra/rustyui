@@ -7,13 +7,16 @@ use anyhow::{Context, Result};
 use candle_core::{DType, Device, Tensor};
 
 mod replay;
+mod spatial;
+use crate::kernels::After;
+use spatial::SpatialConv;
 
 pub(crate) struct ResBlock {
     in_norm: GroupNorm,
-    in_conv: Conv2d,
+    in_conv: SpatialConv,
     emb: Linear,
     out_norm: GroupNorm,
-    out_conv: Conv2d,
+    out_conv: SpatialConv,
     skip: Option<Conv2d>,
 }
 
@@ -21,16 +24,35 @@ impl ResBlock {
     fn forward(&self, x: &Tensor, activated_emb: &Tensor) -> Result<Tensor> {
         let e = self.emb.forward(activated_emb)?.to_dtype(x.dtype())?.unsqueeze(2)?.unsqueeze(3)?;
         // the convolution's bias and the embedding in one pass over its output
-        let h = self.in_conv.forward_plus(&self.in_norm.forward_silu(x)?, &e)?;
+        let h = match self.in_conv.fused(x, Some(&self.in_norm), After::Embedding(&e))? {
+            Some(h) => h,
+            None => self.in_conv.planes()?.forward_plus(&self.in_norm.forward_silu(x)?, &e)?,
+        };
+        let project = || -> Result<Tensor> {
+            match &self.skip {
+                Some(c) => Ok(c.without_bias(x)?),
+                None => Ok(x.clone()),
+            }
+        };
+        let skip_bias = self.skip.as_ref().and_then(|c| c.b.as_ref());
+        let skip = if self.out_conv.candidate() {
+            let skip = project()?;
+            if let Some(y) = self.out_conv.fused(&h, Some(&self.out_norm), After::Skip(&skip, skip_bias))? {
+                return Ok(y);
+            }
+            Some(skip)
+        } else {
+            None
+        };
         let normalized = self.out_norm.forward_silu(&h)?;
         drop(h);
-        let h = self.out_conv.without_bias(&normalized)?;
+        let h = self.out_conv.planes()?.without_bias(&normalized)?;
         drop(normalized);
-        let (skip, skip_bias) = match &self.skip {
-            Some(c) => (c.without_bias(x)?, c.b.as_ref()),
-            None => (x.clone(), None),
+        let skip = match skip {
+            Some(skip) => skip,
+            None => project()?,
         };
-        Ok(crate::kernels::residual_planes(&skip, skip_bias, &h, self.out_conv.b.as_ref())?)
+        Ok(crate::kernels::residual_planes(&skip, skip_bias, &h, self.out_conv.bias.as_ref())?)
     }
 }
 
@@ -204,6 +226,8 @@ struct Block {
     norm2: LayerNorm,
     attn2: Attn,
     norm3: LayerNorm,
+    #[cfg(feature = "fused-geglu")]
+    gate: Option<crate::kernels::projection::Gate>,
     ff_in: Linear,
     ff_out: Linear,
 }
@@ -244,18 +268,28 @@ impl Block {
             drop(n);
             add_norm(&a2, &x, &self.norm3)?
         };
-        // GEGLU: value * gelu(gate), the projection's two halves
+        let h = self.feed_forward_activation(n)?;
+        Ok((x, self.ff_out.forward(&h)?))
+    }
+
+    // GEGLU: value * gelu(gate), the projection's two halves.
+    fn feed_forward_activation(&self, n: Tensor) -> candle_core::Result<Tensor> {
+        #[cfg(feature = "fused-geglu")]
+        if let Some(gate) = &self.gate {
+            if let Some(h) = crate::profile::time("projection + geglu", n.device(), || gate.apply(&n, &self.ff_in))? {
+                return Ok(h);
+            }
+        }
         let h = self.ff_in.forward(&n)?;
         drop(n);
-        let h = crate::profile::time("geglu", h.device(), || {
+        crate::profile::time("geglu", h.device(), || {
             if h.device().is_cuda() {
                 crate::kernels::geglu(&h)
             } else {
                 let half = h.dim(2)? / 2;
                 h.narrow(2, 0, half)? * h.narrow(2, half, half)?.gelu_erf()?
             }
-        })?;
-        Ok((x, self.ff_out.forward(&h)?))
+        })
     }
 }
 
@@ -270,7 +304,7 @@ impl Transformer {
     fn forward(&self, x: &Tensor, ctx: &Tensor, couple: Option<(&CoupleCall, (usize, usize))>) -> Result<Tensor> {
         let (_, _, h, w) = x.dims4()?;
         let mut t = match crate::profile::time("group_norm to tokens", x.device(), || {
-            crate::kernels::group_norm_tokens(x, &self.norm.w, &self.norm.b, self.norm.groups, self.norm.eps)
+            crate::kernels::group_norm_tokens(x, &self.norm.w, &self.norm.b, self.norm.groups, self.norm.eps, false)
         })? {
             Some(t) => t,
             None => crate::kernels::planes_to_tokens(&self.norm.forward(x)?)?,
@@ -296,7 +330,7 @@ pub(crate) enum Layer {
     Res(ResBlock),
     Attn(Transformer),
     Down(Conv2d),
-    Up(Conv2d),
+    Up(SpatialConv),
 }
 
 /// A ControlNet's residuals for one UNet call (ComfyUI's control dict): one for each input
@@ -308,6 +342,7 @@ pub struct Control {
 
 pub struct Unet {
     replay: replay::Cache,
+    prepare_projections: bool,
     time1: Linear,
     time2: Linear,
     label1: Linear,
@@ -347,10 +382,10 @@ fn has(s: &Source, name: &str) -> bool {
 fn resblock(s: &Source, p: &str) -> Result<ResBlock> {
     Ok(ResBlock {
         in_norm: gn(s, &format!("{p}.in_layers.0"), 1e-5)?,
-        in_conv: conv(s, &format!("{p}.in_layers.2"), 1)?,
+        in_conv: SpatialConv::load(s, &format!("{p}.in_layers.2"))?,
         emb: lin(s, &format!("{p}.emb_layers.1"))?,
         out_norm: gn(s, &format!("{p}.out_layers.0"), 1e-5)?,
-        out_conv: conv(s, &format!("{p}.out_layers.3"), 1)?,
+        out_conv: SpatialConv::load(s, &format!("{p}.out_layers.3"))?,
         skip: if has(s, &format!("{p}.skip_connection.weight")) { Some(conv(s, &format!("{p}.skip_connection"), 1)?) } else { None },
     })
 }
@@ -379,6 +414,8 @@ fn transformer(s: &Source, p: &str) -> Result<Transformer> {
             norm2: ln(s, &format!("{b}.norm2"))?,
             attn2: attn(s, &format!("{b}.attn2"), heads)?,
             norm3: ln(s, &format!("{b}.norm3"))?,
+            #[cfg(feature = "fused-geglu")]
+            gate: s.patching.activation.as_ref().map(|lut| lut.gate(s.patching.shape_checks(&format!("{b}.ff.net.0.proj")))),
             ff_in: lin(s, &format!("{b}.ff.net.0.proj"))?,
             ff_out: lin(s, &format!("{b}.ff.net.2"))?,
         });
@@ -398,7 +435,7 @@ pub(crate) fn layers_at(s: &Source, p: &str) -> Result<Vec<Layer>> {
         } else if has(s, &format!("{q}.op.weight")) {
             out.push(Layer::Down(conv(s, &format!("{q}.op"), 2)?));
         } else if has(s, &format!("{q}.conv.weight")) {
-            out.push(Layer::Up(conv(s, &format!("{q}.conv"), 1)?));
+            out.push(Layer::Up(SpatialConv::load(s, &format!("{q}.conv"))?));
         } else if has(s, &format!("{q}.weight")) {
             out.push(Layer::Conv(conv(s, &q, 1)?));
         }
@@ -450,6 +487,7 @@ impl Unet {
         let model_channels = time1.w.dim(1)?;
         Ok(Unet {
             replay: Default::default(),
+            prepare_projections: s.patching.tuned_unet && !s.patching.classic,
             time1,
             time2: lin(s, "time_embed.2")?,
             label1: lin(s, "label_emb.0.0")?,
@@ -484,7 +522,7 @@ impl Unet {
                 Layer::Up(c) => {
                     let (_, _, hh, ww) = h.dims4()?;
                     let (oh, ow) = out_shape.unwrap_or((hh * 2, ww * 2));
-                    c.forward(&nearest_to(&h, oh, ow)?)?
+                    c.upsample(&h, oh, ow)?
                 }
             };
         }
@@ -653,7 +691,11 @@ pub fn debug_unet(ckpt: &std::path::Path, refs: &std::path::Path, dev: &Device) 
         let p = "input_blocks.1.0";
         let x = get16(&format!("{p}.in_layers.0.in"))?;
         report("res: in_layers.0 (GroupNorm)", &rb.in_norm.forward(&x)?, &get(&format!("{p}.in_layers.0"))?)?;
-        report("res: in_layers (norm, SiLU, conv)", &rb.in_conv.forward(&rb.in_norm.forward_silu(&x)?)?, &get(&format!("{p}.in_layers"))?)?;
+        report(
+            "res: in_layers (norm, SiLU, conv)",
+            &rb.in_conv.planes()?.forward(&rb.in_norm.forward_silu(&x)?)?,
+            &get(&format!("{p}.in_layers"))?,
+        )?;
         report(
             "res: emb_layers",
             &rb.emb.forward(&crate::kernels::torch_silu(&get16(&format!("{p}.emb_layers.in"))?)?)?,
@@ -663,7 +705,7 @@ pub fn debug_unet(ckpt: &std::path::Path, refs: &std::path::Path, dev: &Device) 
         report("res: out_layers.0 (GroupNorm)", &rb.out_norm.forward(&y)?, &get(&format!("{p}.out_layers.0"))?)?;
         report(
             "res: out_layers (norm, SiLU, conv)",
-            &rb.out_conv.forward(&rb.out_norm.forward_silu(&y)?)?,
+            &rb.out_conv.planes()?.forward(&rb.out_norm.forward_silu(&y)?)?,
             &get(&format!("{p}.out_layers"))?,
         )?;
     }

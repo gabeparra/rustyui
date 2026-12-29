@@ -948,7 +948,7 @@ impl Engine {
                     _ => {
                         self.esrgan = None;
                         let tl = Instant::now();
-                        let m = Rc::new(Esrgan::load(&path, &self.dev)?);
+                        let m = Rc::new(Esrgan::load(&path, &self.dev, self.sdxl.tuned_esrgan)?);
                         self.dev.synchronize()?;
                         self.timings.push(("load upscale model".into(), tl.elapsed().as_secs_f64()));
                         self.esrgan = Some((path.clone(), m.clone()));
@@ -1740,6 +1740,9 @@ impl Engine {
         let base = {
             let patching = model::Patching {
                 classic,
+                tuned_unet: self.sdxl.tuned_unet && !classic && crate::kernels::tuned_device(&dev),
+                #[cfg(feature = "fused-geglu")]
+                activation: if self.sdxl.fused_geglu && !classic { crate::kernels::projection::Lookup::load(&dev)? } else { None },
                 record: classic.then_some(&weights),
                 parked: self.parked_unet.as_ref().map(|(_, weights)| weights),
                 save_to_host: (park && !restore).then_some(&cpu),

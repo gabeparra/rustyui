@@ -12,8 +12,10 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -115,16 +117,100 @@ cudnnStatus_t run_plan(State &st, cudaStream_t stream, cudnn_frontend::Execution
     return s;
 }
 
+// Plan tags are implementation details. Other releases and devices use
+// the same heuristics as before, even when tuning has been requested.
+bool qualified_device() {
+    if (cudnnGetVersion() != 91900) return false;
+    int gpu;
+    cudaDeviceProp device{};
+    if (cudaGetDevice(&gpu) != cudaSuccess || cudaGetDeviceProperties(&device, gpu) != cudaSuccess) return false;
+    if (std::strcmp(device.name, "NVIDIA GeForce RTX 4090") && std::strcmp(device.name, "NVIDIA GeForce RTX 4070 Ti SUPER")) {
+        return false;
+    }
+    return true;
+}
+
+// Engine 23 varies k12 with the input layout. Keep the split and tile
+// parameters from the NCHW plan, replacing only that numeric value.
+constexpr std::string_view engine23_tail(std::string_view tag) {
+    constexpr std::string_view prefix = "ConvFwd_eng23_k2=0_k12=";
+    constexpr std::string_view split = "_k13=1_k14=2_k15=0_k17=";
+    if (tag.substr(0, prefix.size()) != prefix) return {};
+    tag.remove_prefix(prefix.size());
+    if (!tag.empty() && tag.front() == '-') tag.remove_prefix(1);
+    const auto end = tag.find_first_not_of("0123456789");
+    if (end == 0 || end == tag.npos || tag.substr(end, split.size()) != split) return {};
+    return tag.substr(end);
+}
+static_assert(engine23_tail("ConvFwd_eng23_k2=0_k12=1_k13=1_k14=2_k15=0_k17=480_k18=0_k23=0") ==
+              "_k13=1_k14=2_k15=0_k17=480_k18=0_k23=0");
+static_assert(engine23_tail("ConvFwd_eng23_k2=0_k12=-1_k13=1_k14=20_k15=0_k17=480").empty());
+
+// Look up only candidates known to use a compatible accumulation order.
+// The first forward compares the raw half bits for this layer and size.
+std::string unet_plan(const std::string &tag, bool up) {
+    if (up && tag == "ConvFwd_eng51_k2=3_k13=1_k14=1_k18=0_k23=0")
+        return "ConvFwd_eng51_k2=3_k13=1_k14=1_k18=0_k23=2";
+    auto is = [&](const char *part) {
+        const size_t pos = tag.find(part);
+        if (pos == std::string::npos) return false;
+        const size_t end = pos + std::strlen(part);
+        return end == tag.size() || tag[end] == '_';
+    };
+    if (is("eng22_k2=0_k13=1_k14=2") || is("eng45_k2=1_k5=4_k14=2") || is("eng51_k2=3_k13=1_k14=1")) return "ConvFwd_eng45_k2=1_k5=4_k14=2";
+    if (is("eng45_k2=5_k5=4_k14=4")) return "ConvFwd_eng45_k2=5_k5=4_k14=4";
+    if (is("eng45_k2=0_k5=3_k14=2") || is("eng51_k2=4_k13=0_k14=3") || is("eng51_k2=0_k13=0_k14=2")) return "ConvFwd_eng51_k2=1_k13=0_k14=3_k18=0_k23=2";
+    const auto tail = engine23_tail(tag);
+    if (!tail.empty()) return "ConvFwd_eng23_k2=0_k12=-1" + std::string(tail);
+    return "";
+}
+
+// The fourth 3x3 convolution in a full ESRGAN dense block is unusually
+// slow with the instant heuristic on these two Ada cards. Restrict the
+// alternative to the tested release, device, reference tag and workspace.
+// All other descriptors keep cuDNN's regular order of preference.
+bool try_esrgan_plan(State &st, cudaStream_t stream, cudnn_frontend::OperationGraph &graph,
+                     const std::string &key, void *x, void *y, void *w) {
+    if (!qualified_device()) return false;
+    for (auto mode : {CUDNN_HEUR_MODE_INSTANT, CUDNN_HEUR_MODE_B, CUDNN_HEUR_MODE_FALLBACK}) {
+        try {
+            auto h = cudnn_frontend::EngineHeuristicsBuilder().setOperationGraph(graph).setHeurMode(mode).build();
+            cudnn_frontend::EngineConfigList candidates;
+            filter_configs(h.getEngineConfig(h.getEngineConfigCount()), candidates);
+            for (auto &config : candidates) {
+                try {
+                    auto plan = cudnn_frontend::ExecutionPlanBuilder().setHandle(st.handle).setEngineConfig(config, graph.getTag()).build();
+                    if (plan.getTag() != "ConvFwd_eng34_k2=2_k4=1_k5=0_k6=0_k7=0_k19=0" || plan.getWorkspaceSize() != 1572992) continue;
+                    bool oom = false;
+                    if (run_plan(st, stream, plan, x, y, w, oom) != CUDNN_STATUS_SUCCESS) return false;
+                    std::fprintf(stderr, "[engine] selected tuned ESRGAN convolution (%s)\n", plan.getTag().c_str());
+                    st.plans.emplace(key, std::move(plan));
+                    return true;
+                } catch (cudnn_frontend::cudnnException &) {
+                    // An unsupported configuration does not rule out later ones.
+                }
+            }
+        } catch (cudnn_frontend::cudnnException &) {
+            // Some heuristic lists are unavailable for a given convolution.
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 extern "C" {
+int rustyui_tuned_device() { return qualified_device() ? 1 : 0; }
+
 
 // op 0: y = conv(x, w); op 1: x = the backward-data convolution of y (a transposed convolution, as
 // torch's cudnn_convolution_transpose runs it), for nd-dimensional (4: NCHW, 5: NCDHW) tensors in
 // torch's layout description (sizes and strides in elements), padding, stride and dilation per
 // spatial dimension, dtype 0 bfloat16, 1 half, 2 float, nhwc 1 when torch runs the convolution
-// channels-last (its input or weight is). Groups follow from x's and w's channels.
-// Returns 0, or -1 with the reason in err.
+// channels-last (its input or weight is). Op 2 is forward with the optional
+// ESRGAN plan and a separate cache key. Groups follow from x's and w's channels.
+// Ops 3 and 4 request the UNet residual and upsample plans. Return 1
+// if no corresponding plan is available, 0 on success, -1 on error.
 int rustyui_conv(void *stream_, int op_kind, int dtype, int nhwc, int nd, const int64_t *x_dim, const int64_t *x_stride, const int64_t *w_dim,
                  const int64_t *w_stride, const int64_t *y_dim, const int64_t *y_stride, const int64_t *pad,
                  const int64_t *stride, const int64_t *dil, void *x, void *w, void *y, char *err, int err_len) {
@@ -150,14 +236,18 @@ int rustyui_conv(void *stream_, int op_kind, int dtype, int nhwc, int nd, const 
     uint8_t ax = alignment_of(x), aw = alignment_of(w), ay = alignment_of(y);
 
     // the cache key: what torch's CacheKey holds for a forward convolution
-    std::string key = std::to_string(op_kind) + ":" + std::to_string(dtype) + ":" + std::to_string(nhwc) + ":" + std::to_string(nd);
-    for (const int64_t *a : {x_dim, x_stride, w_dim, w_stride, y_dim, y_stride}) {
-        for (int i = 0; i < nd; i++) key += "," + std::to_string(a[i]);
-    }
-    for (const int64_t *a : {pad, stride, dil}) {
-        for (int i = 0; i < ns; i++) key += ";" + std::to_string(a[i]);
-    }
-    key += "|" + std::to_string(ax) + "," + std::to_string(aw) + "," + std::to_string(ay);
+    auto key_for = [&](int op, int last, const int64_t *xs, const int64_t *ws, const int64_t *ys) {
+        std::string key = std::to_string(op) + ":" + std::to_string(dtype) + ":" + std::to_string(last) + ":" + std::to_string(nd);
+        for (const int64_t *a : {x_dim, xs, w_dim, ws, y_dim, ys}) {
+            for (int i = 0; i < nd; i++) key += "," + std::to_string(a[i]);
+        }
+        for (const int64_t *a : {pad, stride, dil}) {
+            for (int i = 0; i < ns; i++) key += ";" + std::to_string(a[i]);
+        }
+        key += "|" + std::to_string(ax) + "," + std::to_string(aw) + "," + std::to_string(ay);
+        return key;
+    };
+    std::string key = key_for(op_kind, nhwc, x_stride, w_stride, y_stride);
 
     // no room for a workspace is an out-of-memory error the caller can free memory for and retry;
     // moving on to an engine that needs less (torch's try_configs does) would change the plan, and
@@ -176,6 +266,20 @@ int rustyui_conv(void *stream_, int op_kind, int dtype, int nhwc, int nd, const 
         return -1;
     }
 
+    const bool unet = op_kind == 3 || op_kind == 4;
+    std::string requested;
+    if (unet) {
+        if (nd != 4 || !nhwc || dtype != 1 || ax != 32 || aw != 32 || ay != 32 || !qualified_device()) return 1;
+        // Match the plan that actually ran on NCHW data. Missing reference
+        // plans or unfamiliar tags simply disable the shortcut.
+        auto nchw = [](const int64_t *d) {
+            return std::array<int64_t, 4>{d[1] * d[2] * d[3], d[2] * d[3], d[3], 1};
+        };
+        auto ref = st.plans.find(key_for(0, 0, nchw(x_dim).data(), nchw(w_dim).data(), nchw(y_dim).data()));
+        if (ref == st.plans.end()) return 1;
+        requested = unet_plan(ref->second.getTag(), op_kind == 4);
+        if (requested.empty()) return 1;
+    }
     try {
         // build_opgraph
         auto conv = cudnn_frontend::ConvDescBuilder()
@@ -215,7 +319,7 @@ int rustyui_conv(void *stream_, int op_kind, int dtype, int nhwc, int nd, const 
             filter_configs(list, kept);
             return kept;
         };
-        for (int pass = 0; pass < 2; pass++) {
+        for (int pass = 0; pass < (unet ? 1 : 2); pass++) {
             std::vector<cudnn_frontend::GeneratorSource> sources;
             if (pass == 0) {
                 sources.push_back(heuristics_source);
@@ -228,7 +332,19 @@ int rustyui_conv(void *stream_, int op_kind, int dtype, int nhwc, int nd, const 
             for (auto &config : configs) {
                 try {
                     auto plan = cudnn_frontend::ExecutionPlanBuilder().setHandle(st.handle).setEngineConfig(config, tag).build();
+                    if (unet && plan.getTag() != requested) continue;
+                    if (op_kind == 2) {
+                        // A plan cached for this key must always be the candidate.
+                        // Otherwise a later alignment could skip the bit check.
+                        if (pass != 0 || dtype != 2 || nhwc || nd != 4 || ax != 32 || aw != 32 || ay != 32 ||
+                            x_dim[0] != 1 || x_dim[1] != 160 || x_dim[2] != 512 || x_dim[3] != 512 ||
+                            w_dim[0] != 32 || w_dim[1] != 160 || w_dim[2] != 3 || w_dim[3] != 3 ||
+                            pad[0] != 1 || pad[1] != 1 || stride[0] != 1 || stride[1] != 1 || dil[0] != 1 || dil[1] != 1 ||
+                            plan.getTag() != "ConvFwd_eng28_k2=3_k3=0") return 1;
+                        return try_esrgan_plan(st, stream, graph, key, x, y, w) ? 0 : 1;
+                    }
                     if (run_plan(st, stream, plan, x, y, w, oom) != CUDNN_STATUS_SUCCESS) {
+                        if (unet) return 1;
                         if (oom) return out_of_memory(plan);
                         continue;
                     }
@@ -238,9 +354,11 @@ int rustyui_conv(void *stream_, int op_kind, int dtype, int nhwc, int nd, const 
                 }
             }
         }
+        if (unet || op_kind == 2) return 1;
         snprintf(err, err_len, "cuDNN found no engine for this convolution");
         return -1;
     } catch (cudnn_frontend::cudnnException &e) {
+        if (unet || op_kind == 2) return 1;
         snprintf(err, err_len, "cudnn_frontend: %s", e.what());
         return -1;
     }

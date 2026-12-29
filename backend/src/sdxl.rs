@@ -22,6 +22,9 @@ pub struct Options {
     pub phased: bool,
     pub verify_resize: bool,
     pub half_final: bool,
+    pub tuned_esrgan: bool,
+    pub tuned_unet: bool,
+    pub fused_geglu: bool,
     pub cuda_graph: bool,
     pub checkpoint_cache_mib: u32,
     pub checkpoint_prefetch: u8,
@@ -36,6 +39,8 @@ impl Options {
 
     pub fn from_args(args: &[String]) -> Result<Self> {
         let has = |flag| args.iter().any(|a| a == flag);
+        let fused_geglu = has("--fused-geglu");
+        ensure!(!fused_geglu || cfg!(feature = "fused-geglu"), "--fused-geglu requires the fused-geglu build feature");
         let mut checkpoint_prefetch = 0;
         if let Some(i) = args.iter().position(|a| a == "--checkpoint-prefetch") {
             checkpoint_prefetch = args
@@ -71,6 +76,9 @@ impl Options {
             phased: has("--phased"),
             verify_resize: has("--verify-resize"),
             half_final: has("--half-final"),
+            tuned_esrgan: has("--tuned-esrgan"),
+            tuned_unet: has("--tuned-unet"),
+            fused_geglu,
             cuda_graph: has("--cuda-graph"),
             checkpoint_cache_mib,
             checkpoint_prefetch,
@@ -91,6 +99,7 @@ impl Options {
                     requested.checkpoint_prefetch <= self.checkpoint_prefetch,
                     "checkpoint_prefetch exceeds the server's --checkpoint-prefetch"
                 );
+                ensure!(!requested.fused_geglu || cfg!(feature = "fused-geglu"), "fused_geglu requires the fused-geglu build feature");
                 Ok(requested)
             }
         }
@@ -287,6 +296,9 @@ mod tests {
         for other in [
             Options { unet: UnetPolicy::Park, ..graph },
             Options { half_final: true, ..graph },
+            Options { tuned_esrgan: true, ..graph },
+            Options { tuned_unet: true, ..graph },
+            Options { fused_geglu: true, ..graph },
             Options { phased: true, ..graph },
             Options { verify_resize: true, ..graph },
             Options { independent: false, ..graph },
@@ -304,6 +316,37 @@ mod tests {
         let options = Options::default();
         assert!(options.request(&json!({"rustyui_sdxl":{"cuda_graph":true}})).unwrap().cuda_graph);
         assert!(options.request(&json!({"rustyui_sdxl":{"cuda_graph":"yes"}})).is_err());
+    }
+
+    #[test]
+    fn fused_projection_requires_an_explicit_request_and_build() {
+        let base = Options::default();
+        assert!(!base.fused_geglu);
+        assert!(base.request(&json!({"rustyui_sdxl":{"fused_geglu":1}})).is_err());
+        let a = Options::from_args(&["--fused-geglu".to_owned()]);
+        let b = base.request(&json!({"rustyui_sdxl":{"fused_geglu":true}}));
+        if cfg!(feature = "fused-geglu") {
+            assert_eq!(a.unwrap(), Options { fused_geglu: true, ..base });
+            let enabled = b.unwrap();
+            assert!(enabled.fused_geglu);
+            assert_eq!(enabled.request(&json!({"rustyui_sdxl":{}})).unwrap(), base);
+        } else {
+            assert!(a.is_err() && b.is_err());
+        }
+    }
+
+    #[test]
+    fn tuned_plans_are_opt_in_and_independent_of_precision() {
+        let options = Options::default();
+        assert!(!options.tuned_esrgan && !options.tuned_unet);
+        let layout = Options::from_args(&["--tuned-unet".into()]).unwrap();
+        assert!(layout.tuned_unet && !layout.tuned_esrgan);
+        assert_eq!(options.request(&json!({"rustyui_sdxl":{"tuned_unet":true}})).unwrap(), layout);
+        let cli = Options::from_args(&["--tuned-esrgan".into()]).unwrap();
+        assert!(cli.tuned_esrgan && !cli.half_final);
+        assert_eq!(options.request(&json!({"rustyui_sdxl":{"tuned_esrgan":true}})).unwrap(), cli);
+        assert_eq!(cli.request(&json!({"rustyui_sdxl":{}})).unwrap(), options);
+        assert!(cli.request(&json!({"rustyui_sdxl":{"tuned_esrgan":1}})).is_err());
     }
 
     #[test]

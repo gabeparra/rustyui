@@ -8,11 +8,53 @@
 use crate::nn::Conv2d;
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 
 struct Rdb {
     convs: Vec<Conv2d>, // conv1..conv5
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DensePlan {
+    Standard,
+    Check,
+    Tuned,
+}
+
+/// A plan selection belongs to one loaded upscaler. Edges and the half
+/// precision path must never consume the first full tile's check.
+fn dense_conv(x: &Tensor, c: &Conv2d, plan: &Cell<DensePlan>) -> candle_core::Result<Tensor> {
+    let standard = || crate::kernels::cudnn_conv(x, &c.w, &[c.padding; 2], &[c.stride; 2], &[1; 2]);
+    if plan.get() == DensePlan::Standard
+        || x.dtype() != DType::F32
+        || x.dims() != [1, 160, 512, 512]
+        || c.w.dims() != [32, 160, 3, 3]
+        || c.padding != 1
+        || c.stride != 1
+    {
+        return standard();
+    }
+    if plan.get() == DensePlan::Tuned {
+        if let Some(y) = crate::kernels::esrgan_dense_conv(x, &c.w)? {
+            return Ok(y);
+        }
+        plan.set(DensePlan::Standard);
+        return standard();
+    }
+    // A retry after an allocation failure must use the ordinary path.
+    plan.set(DensePlan::Standard);
+    let reference = standard()?;
+    let Some(trial) = crate::kernels::esrgan_dense_conv(x, &c.w)? else {
+        return Ok(reference);
+    };
+    if crate::kernels::same_bits(&reference, &trial)? {
+        plan.set(DensePlan::Tuned);
+    } else {
+        eprintln!("[engine] ESRGAN convolution differed, keeping the standard plan");
+    }
+    Ok(reference)
 }
 
 /// one of the model's convolutions, channels-last when `nhwc`
@@ -36,7 +78,7 @@ fn activated(c: &Conv2d, x: Tensor, nhwc: bool, capture: Option<&mut dyn FnMut(&
 impl Rdb {
     /// The first channels hold the residual input. Subsequent convolutions
     /// append their activations, then conv5 updates the prefix in place.
-    fn update_prefix(&self, buf: &Tensor, width: usize, last: bool) -> Result<()> {
+    fn update_prefix(&self, buf: &Tensor, width: usize, last: bool, plan: &Cell<DensePlan>) -> Result<()> {
         use crate::kernels::EsrganStore;
         let capacity = buf.dim(0)?.checked_sub(width).context("missing ESRGAN skip space")?;
         let mut channels = width;
@@ -56,7 +98,7 @@ impl Rdb {
             };
             let bias = c.b.as_ref().context("missing ESRGAN bias")?;
             crate::profile::time("conv2d + store", buf.device(), || {
-                let y = crate::kernels::cudnn_conv(&x, &c.w, &[c.padding; 2], &[c.stride; 2], &[1; 2])?;
+                let y = dense_conv(&x, c, plan)?;
                 dst.inplace_op3(&y, bias, &op)
             })?;
             channels += out;
@@ -129,6 +171,7 @@ fn write_tile(dst: &Tensor, tile: &Tensor, y: usize, x: usize) -> Result<()> {
 }
 
 pub struct Esrgan {
+    dense_plan: Cell<DensePlan>,
     first: Conv2d,
     blocks: Vec<[Rdb; 3]>,
     trunk: Conv2d,
@@ -163,6 +206,7 @@ impl Esrgan {
             blocks.push([block(a)?, block(b)?, block(c)?]);
         }
         Ok(Self {
+            dense_plan: Cell::new(DensePlan::Standard),
             first: cast(&self.first)?,
             blocks,
             trunk: cast(&self.trunk)?,
@@ -173,7 +217,7 @@ impl Esrgan {
         })
     }
 
-    pub fn load(path: &Path, dev: &Device) -> Result<Self> {
+    pub fn load(path: &Path, dev: &Device, tuned: bool) -> Result<Self> {
         let mut tensors = candle_core::pickle::read_all(path).with_context(|| format!("read {}", path.display()))?;
         if tensors.iter().any(|(k, _)| k.starts_with("params_ema.")) {
             tensors = tensors.into_iter().filter_map(|(k, v)| k.strip_prefix("params_ema.").map(|s| (s.to_string(), v))).collect();
@@ -203,6 +247,7 @@ impl Esrgan {
         let up: Vec<Conv2d> = idx[..idx.len() - 2].iter().map(|n| conv(&sd, &format!("model.{n}"), dev)).collect::<Result<_>>()?;
         let scale = 1 << up.len();
         Ok(Esrgan {
+            dense_plan: Cell::new(if tuned && crate::kernels::tuned_device(dev) { DensePlan::Check } else { DensePlan::Standard }),
             first: conv(&sd, "model.0", dev)?,
             trunk: conv(&sd, &format!("model.1.sub.{i}"), dev)?,
             blocks,
@@ -247,9 +292,9 @@ impl Esrgan {
                 buf.slice_set(&start, 0, 0)?;
                 buf.slice_set(&start, 0, channels)?;
                 for [a, b, c] in &self.blocks {
-                    a.update_prefix(&buf, features, false)?;
-                    b.update_prefix(&buf, features, false)?;
-                    c.update_prefix(&buf, features, true)?;
+                    a.update_prefix(&buf, features, false, &self.dense_plan)?;
+                    b.update_prefix(&buf, features, false, &self.dense_plan)?;
+                    c.update_prefix(&buf, features, true, &self.dense_plan)?;
                 }
                 h = buf.narrow(0, 0, features)?.unsqueeze(0)?;
             } else {
@@ -289,12 +334,17 @@ impl Esrgan {
     /// comfy.utils.tiled_scale with tile 512, overlap 32, then clamp to [0, 1].
     /// image: (1, 3, h, w) f32 in [0, 1]; `nhwc` when ComfyUI holds it as NHWC memory.
     pub fn upscale(&self, image: &Tensor, nhwc: bool) -> Result<Tensor> {
+        let compact = !nhwc && self.dense_plan.get() != DensePlan::Standard && self.first.w.dtype() == DType::F32;
+        Self::tiled(image, self.scale, compact, |tile| self.call(tile, nhwc))
+    }
+
+    fn tiled(image: &Tensor, s: usize, compact: bool, mut predict: impl FnMut(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
         let (b, c, h, w) = image.dims4()?;
         anyhow::ensure!(b == 1 && c == 3, "upscale: one RGB image at a time");
-        let (tile, overlap, s) = (512usize, 32usize, self.scale);
+        let (tile, overlap) = (512usize, 32usize);
         let dev = image.device();
         if h <= tile && w <= tile {
-            return self.call(image, nhwc);
+            return predict(image);
         }
         let positions = |n: usize| -> Vec<usize> {
             if n > tile {
@@ -305,14 +355,22 @@ impl Esrgan {
         };
         let (oh, ow) = (h * s, w * s);
         let out = Tensor::zeros((1, 3, oh, ow), DType::F32, dev)?;
-        let div = Tensor::zeros((1, 1, oh, ow), DType::F32, dev)?;
+        // Both measured grids have at least 64 input pixels in the
+        // final tile, so its first and last feathers cannot intersect.
+        let direct = compact && s == 4 && dev.is_cuda() && h == w && matches!(h, 1024 | 1536);
+        let div = if direct { None } else { Some(Tensor::zeros((1, 1, oh, ow), DType::F32, dev)?) };
         for py in positions(h) {
             for px in positions(w) {
                 let y0 = py.min(h.saturating_sub(overlap));
                 let x0 = px.min(w.saturating_sub(overlap));
                 let th = tile.min(h - y0);
                 let tw = tile.min(w - x0);
-                let ps = self.call(&image.narrow(2, y0, th)?.narrow(3, x0, tw)?, nhwc)?;
+                let ps = predict(&image.narrow(2, y0, th)?.narrow(3, x0, tw)?)?;
+                let Some(div) = div.as_ref() else {
+                    let tile = crate::kernels::FeatherTile { top: y0 * s, left: x0 * s };
+                    out.inplace_op2(&ps.contiguous()?, &tile)?;
+                    continue;
+                };
                 let (ph, pw) = (th * s, tw * s);
                 // feather: ramps of (t+1)/f over the first and last f rows and columns
                 let f = overlap * s;
@@ -339,10 +397,13 @@ impl Esrgan {
                 let cur = out.narrow(2, uy, ly)?.narrow(3, ux, lx)?;
                 write_tile(&out, &(cur + add)?, uy, ux)?;
                 let curd = div.narrow(2, uy, ly)?.narrow(3, ux, lx)?;
-                write_tile(&div, &(curd + mask)?, uy, ux)?;
+                write_tile(div, &(curd + mask)?, uy, ux)?;
             }
         }
-        Ok(out.broadcast_div(&div)?.clamp(0f32, 1f32)?)
+        match div {
+            Some(div) => Ok(out.broadcast_div(&div)?.clamp(0f32, 1f32)?),
+            None => Ok(out),
+        }
     }
 }
 
@@ -350,7 +411,7 @@ impl Esrgan {
 /// model's output for it against ComfyUI's, then the node's result; in the tiles that hold the
 /// pixel the capture names, every stage of the model in its window around that pixel
 pub fn debug_esrgan(model: &Path, refs: &Path, dev: &Device) -> Result<()> {
-    let up = Esrgan::load(model, dev)?;
+    let up = Esrgan::load(model, dev, false)?;
     let meta = crate::ltx_upsampler::metadata(refs)?;
     let info: serde_json::Value = serde_json::from_str(meta.get("info").and_then(|v| v.as_str()).context("the capture has no info")?)?;
     let r = unsafe { candle_core::safetensors::MmapedSafetensors::new(refs)? };
@@ -400,6 +461,88 @@ mod tests {
 
     #[test]
     #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_feather_matches_accumulated_masks_and_partial_tiles() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        // Offset each tile within a deterministic stream of finite [0, 1]
+        // values. Exercise saturation, actual f32 rounding and nonzero offsets.
+        let n = 3 * 2048 * 2048 + 65536;
+        let mut word = 19u32;
+        let samples = (0..n)
+            .map(|index| {
+                word = word.wrapping_mul(1664525).wrapping_add(1013904223);
+                match index % 11 {
+                    0 => 0.,
+                    1 => 1.,
+                    2 => f32::from_bits(0x3f7fffff),
+                    3 => f32::from_bits(0x00800000),
+                    _ => (word >> 8) as f32 * (1. / 16_777_216.),
+                }
+            })
+            .collect::<Vec<_>>();
+        let data = Tensor::from_vec(samples, n, &dev)?;
+        let mut tested = 0;
+        for edge in [1024usize, 1536] {
+            let image = Tensor::zeros((1, 3, edge, edge), DType::F32, &dev)?;
+            let draw = |compact: bool| -> Result<Tensor> {
+                let mut i = 0;
+                let result = Esrgan::tiled(&image, 4, compact, |src| {
+                    let (_, _, h, w) = src.dims4()?;
+                    i += 1;
+                    Ok(data.narrow(0, i * 1217, 3 * h * w * 16)?.reshape((1, 3, h * 4, w * 4))?)
+                })?;
+                assert_eq!(i, if edge == 1024 { 9 } else { 16 });
+                Ok(result)
+            };
+            let expected = draw(false)?;
+            let actual = draw(true)?;
+            assert!(crate::kernels::same_bits(&expected, &actual)?, "feather grid {edge}");
+            tested += actual.elem_count();
+            let invalid = crate::kernels::FeatherTile { top: 0, left: 1 };
+            assert!(actual.inplace_op2(&image, &invalid).is_err());
+        }
+        assert_eq!(tested, 163_577_856);
+        println!("ESRGAN feather values checked: {tested}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
+    fn sdxl_cuda_dense_plan_checks_the_first_full_tile() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let mut seed = 49u32;
+        let mut make = |shape: &[usize], scale: f32| -> Result<Tensor> {
+            let values: Vec<_> = (0..shape.iter().product::<usize>())
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    seed as i32 as f32 / i32::MAX as f32 * scale
+                })
+                .collect();
+            Ok(Tensor::from_vec(values, shape, &dev)?)
+        };
+        let plan = Cell::new(DensePlan::Check);
+        let c = Conv2d { w: make(&[32, 160, 3, 3], 0.029)?, b: None, padding: 1, stride: 1 };
+        let edge = make(&[1, 160, 32, 64], 1.0)?;
+        let _ = dense_conv(&edge, &c, &plan)?;
+        assert_eq!(plan.get(), DensePlan::Check);
+        // A different spatial size has no tuned plan, even in the CUDA backend.
+        assert!(crate::kernels::esrgan_dense_conv(&edge, &c.w)?.is_none());
+        for scale in [1.3, 0.02] {
+            let x = make(&[1, 160, 512, 512], scale)?;
+            let reference = c.without_bias(&x)?;
+            let candidate = dense_conv(&x, &c, &plan)?;
+            assert!(crate::kernels::same_bits(&reference, &candidate)?);
+            assert_ne!(plan.get(), DensePlan::Check);
+        }
+        let pos = Tensor::from_vec(vec![0_f32; 513], 513, &dev)?;
+        let mut changed = vec![0_f32; 513];
+        changed[512] = -0.0;
+        let neg = Tensor::from_vec(changed, 513, &dev)?;
+        assert!(!crate::kernels::same_bits(&pos, &neg)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an idle CUDA device"]
     fn sdxl_cuda_dense_block_matches_each_residual() -> Result<()> {
         let dev = Device::new_cuda(0)?;
         let make = |n: usize| -> Result<Tensor> {
@@ -432,7 +575,7 @@ mod tests {
                     if i == 2 {
                         reference = (reference.affine(0.2, 0.)? + &skip)?;
                     }
-                    block.update_prefix(&scratch, 64, i == 2)?;
+                    block.update_prefix(&scratch, 64, i == 2, &Cell::new(DensePlan::Standard))?;
                     assert_eq!(bits(&prefix)?, bits(&reference)?);
                 }
                 assert_eq!(bits(&scratch.narrow(0, 192, 64)?)?, bits(&reference)?);

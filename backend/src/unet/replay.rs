@@ -114,6 +114,20 @@ fn record(stream: &Arc<CudaStream>, forward: impl FnOnce() -> Result<()>) -> Res
     Ok(graph)
 }
 
+/// Materialize long-lived prompt projections before allocating the first
+/// spatial activations. The usual attention path reads the same tensors from
+/// the sampler's cache. This keeps graph inputs out of temporary storage
+/// pages that the decoder and upscaler will need after sampling.
+fn prepare_context<'a>(ctx: &Tensor, layers: impl Iterator<Item = &'a super::Linear>) -> Result<()> {
+    if !KV.with(|c| c.borrow().is_some()) {
+        return Ok(());
+    }
+    for layer in layers {
+        super::project_ctx(layer, ctx)?;
+    }
+    Ok(())
+}
+
 impl Replay {
     fn capture(unet: &Unet, x: &Tensor, emb: &Tensor, ctx: &Tensor, key: ContextKey, stream: &Arc<CudaStream>) -> Result<Self> {
         let kv = KV.with(|cell| {
@@ -188,6 +202,17 @@ impl Unet {
         // A new prompt of the same length must also populate its own K/V
         // cache before copying anything into the recorded addresses.
         if refresh && !KV.with(|cell| cell.borrow().as_ref().is_some_and(|m| m.keys().any(|(_, id)| *id == ctx.id()))) {
+            if self.prepare_projections {
+                let layers = self.input.iter().flatten().chain(&self.middle).chain(self.output.iter().flatten());
+                let projections = layers
+                    .filter_map(|layer| match layer {
+                        super::Layer::Attn(t) => Some(t.blocks.iter()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .flat_map(|b| [&b.attn2.k, &b.attn2.v]);
+                prepare_context(ctx, projections)?;
+            }
             return eager();
         }
         let emb = self.embedding(t, x.dtype(), y, dev)?;
@@ -224,6 +249,37 @@ impl Unet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_projections_are_scoped_to_one_prompt_and_sampler() -> Result<()> {
+        use super::super::{project_ctx, KvCache, Linear};
+        let dev = &Device::Cpu;
+        let x = Tensor::from_vec(vec![1., 2., 3., 4_f32], (1, 2, 2), dev)?;
+        let v = Tensor::from_vec(vec![4., 3., 2., 1_f32], (1, 2, 2), dev)?;
+        let k = Linear { w: Tensor::from_vec(vec![1., 0., 0., 2_f32], (2, 2), dev)?, b: None };
+        let value = Linear { w: Tensor::from_vec(vec![0., 1., 3., 0_f32], (2, 2), dev)?, b: None };
+        prepare_context(&x, [&k, &value].into_iter())?;
+        assert!(KV.with(|c| c.borrow().is_none()));
+        {
+            let _cache = KvCache::begin();
+            prepare_context(&x, [&k, &value].into_iter())?;
+            let ids = KV.with(|c| {
+                let cache = c.borrow();
+                let keys = cache.as_ref().unwrap();
+                assert_eq!(keys.len(), 2);
+                [keys[&(k.w.id(), x.id())].id(), keys[&(value.w.id(), x.id())].id()]
+            });
+            assert_eq!(project_ctx(&k, &x)?.id(), ids[0]);
+            assert_eq!(project_ctx(&value, &x)?.id(), ids[1]);
+            assert_eq!(project_ctx(&value, &x)?.flatten_all()?.to_vec1::<f32>()?, [2., 3., 4., 9.]);
+            prepare_context(&v, [&k, &value].into_iter())?;
+            assert_ne!(project_ctx(&k, &v)?.id(), ids[0]);
+            assert_eq!(project_ctx(&k, &v)?.flatten_all()?.to_vec1::<f32>()?, [4., 6., 2., 2.]);
+            assert_eq!(project_ctx(&k, &x)?.id(), ids[0]);
+        }
+        assert!(KV.with(|c| c.borrow().is_none()));
+        Ok(())
+    }
 
     #[test]
     fn graph_shapes_exclude_host_interpolation_and_mismatched_layouts() {

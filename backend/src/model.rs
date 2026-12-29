@@ -390,9 +390,14 @@ enum HostWeight {
     Pinned(crate::kernels::PinnedWeight),
 }
 
+/// Per-layer layout and projection decisions. They can survive a park and restore
+/// of the same weights, never a change of model or LoRAs.
+pub(crate) type ShapeChecks = Rc<RefCell<HashMap<(usize, usize, usize), bool>>>;
+
 /// One folded SDXL stack. Other checkpoints and hook loads cannot share it.
 pub struct ParkedUnet {
     weights: HashMap<String, HostWeight>,
+    shape_checks: RefCell<HashMap<String, ShapeChecks>>,
     pin: bool,
     pub pinned_bytes: usize,
 }
@@ -400,7 +405,11 @@ pub struct ParkedUnet {
 impl ParkedUnet {
     pub fn new(pin: bool) -> Self {
         let pin = pin && std::env::var_os("RUSTYUI_NO_PIN").is_none() && crate::ltx::mem_available() >= 21usize << 30;
-        Self { weights: HashMap::new(), pin, pinned_bytes: 0 }
+        Self { weights: HashMap::new(), shape_checks: RefCell::default(), pin, pinned_bytes: 0 }
+    }
+
+    fn shape_checks(&self, name: &str) -> ShapeChecks {
+        self.shape_checks.borrow_mut().entry(name.to_owned()).or_default().clone()
     }
 
     fn save(&mut self, name: &str, t: &Tensor) -> Result<()> {
@@ -437,6 +446,9 @@ impl ParkedUnet {
 /// How a load patches its weights beyond DynamicVRAM's fold of `loras` (the default: none of this)
 #[derive(Default)]
 pub struct Patching<'a> {
+    #[cfg(feature = "fused-geglu")]
+    pub(crate) activation: Option<crate::kernels::projection::Lookup>,
+    pub tuned_unet: bool,
     /// Fold the LoRAs as the classic ModelPatcher does, which a sampler swaps to when any
     /// conditioning has hooks (CFGGuider.inner_set_conds' non-dynamic delegate, a second copy of
     /// the model loaded from the file): up and down cast to f32, their mm in f32, the product scaled
@@ -455,6 +467,18 @@ pub struct Patching<'a> {
     /// Exact CPU copies of the final, already folded weights for one SDXL stack.
     pub parked: Option<&'a ParkedUnet>,
     pub save_to_host: Option<&'a RefCell<ParkedUnet>>,
+}
+
+impl Patching<'_> {
+    pub(crate) fn shape_checks(&self, name: &str) -> ShapeChecks {
+        if let Some(loaded) = self.parked {
+            loaded.shape_checks(name)
+        } else if let Some(store) = self.save_to_host {
+            store.borrow().shape_checks(name)
+        } else {
+            ShapeChecks::default()
+        }
+    }
 }
 
 impl Source<'_> {
@@ -895,6 +919,20 @@ mod tests {
         discard_checkpoint(&mut data);
         assert!(marks.into_iter().all(|i| data[i] == 0));
         Ok(())
+    }
+
+    #[test]
+    fn parked_layouts_stay_with_the_same_stack_and_layer() {
+        let store = RefCell::new(ParkedUnet::new(false));
+        let saving = Patching { save_to_host: Some(&store), ..Default::default() };
+        let key = (2, 52, 76);
+        saving.shape_checks("a").borrow_mut().insert(key, true);
+        let parked = store.into_inner();
+        let loaded = Patching { parked: Some(&parked), ..Default::default() };
+        assert_eq!(loaded.shape_checks("a").borrow().get(&key), Some(&true));
+        assert!(loaded.shape_checks("b").borrow().is_empty());
+        assert!(Patching::default().shape_checks("a").borrow().is_empty());
+        assert!(ParkedUnet::new(false).shape_checks("a").borrow().is_empty());
     }
 
     #[test]

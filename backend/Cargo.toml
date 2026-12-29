@@ -6,6 +6,8 @@ repository = "https://github.com/gabeparra/rustyui"
 description = "rustyui's backend: runs ComfyUI API graphs in Rust on candle (SDXL; LTX-2.3 in progress), serves ComfyUI's HTTP API and the node editor"
 
 [features]
+# Optional ahead-of-time GEGLU projection for sm_89.
+fused-geglu = ["precompile-sdxl"]
 # Build native images for Candle modules used during SDXL startup.
 precompile-sdxl = ["dep:candle-kernels", "candle-core/precompiled-kernels"]
 

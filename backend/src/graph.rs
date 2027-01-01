@@ -2592,6 +2592,8 @@ impl Engine {
         if outputs.is_empty() {
             bail!("the graph has no SaveImage or SaveVideo node");
         }
+        // the walks below recurse along the links
+        crate::validate::dependencies(&self.graph, &outputs)?;
         // ComfyUI's execution_cached: the nodes whose outputs the last graphs left in the cache
         let ids: Vec<String> = self.graph.keys().cloned().collect();
         if self.sdxl.phased {

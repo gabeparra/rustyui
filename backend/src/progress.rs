@@ -122,7 +122,9 @@ fn set_state(n: &mut Now, id: &str, f: impl FnOnce(&mut (String, f64, f64, &'sta
 /// the next prompt, as in ComfyUI) unless this prompt was stopped before it started, and
 /// execution_start goes out
 pub fn start(prompt: &str, client: Option<&str>) {
-    let stopped = STOP_AT_START.lock().unwrap().take().is_some_and(|p| p == prompt);
+    // held until the prompt counts as running, so that `stop` finds it either waiting or running
+    let mut stop = STOP_AT_START.lock().unwrap();
+    let stopped = stop.take().is_some_and(|p| p == prompt);
     INTERRUPT.store(stopped, Ordering::SeqCst);
     let mut n = Now {
         prompt: prompt.to_string(),
@@ -214,9 +216,13 @@ pub fn interrupt(prompt: Option<&str>) -> bool {
     false
 }
 
-/// Stops `prompt` as soon as it starts (the worker has it but has not started it yet)
-pub fn interrupt_at_start(prompt: &str) {
-    *STOP_AT_START.lock().unwrap() = Some(prompt.to_string());
+/// Stops `prompt`, which the worker has: at its next step or node once it runs, else as soon as it
+/// starts
+pub fn stop(prompt: &str) {
+    let mut stop = STOP_AT_START.lock().unwrap();
+    if !interrupt(Some(prompt)) {
+        *stop = Some(prompt.to_string());
+    }
 }
 
 /// Fails with Interrupted once /interrupt has asked
@@ -329,7 +335,7 @@ mod tests {
         assert!(messages.iter().all(|m| m[1]["timestamp"].is_u64()));
         done();
         // stopped while it waited to start: it stops at its first node; another prompt is not
-        interrupt_at_start("b");
+        stop("b");
         start("b", None);
         assert!(check().is_err());
         start("c", None);

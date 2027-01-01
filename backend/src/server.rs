@@ -580,9 +580,7 @@ fn output_of(files: &[PathBuf], out: &Path, temp: &Path) -> Value {
 /// Stops the prompt the worker has: at its next step or node once it has started, else as soon
 /// as it starts (it may still be waiting for ComfyUI or the card)
 fn stop_running(id: &str) {
-    if !crate::progress::interrupt(Some(id)) {
-        crate::progress::interrupt_at_start(id);
-    }
+    crate::progress::stop(id);
 }
 
 /// GET /history: ComfyUI's get_history, oldest first; with max_items and no offset, the newest
@@ -1373,6 +1371,10 @@ fn queue_prompt(srv: &Arc<Server>, req: tiny_http::Request, body: &[u8]) {
         let error = json!({"type": "prompt_no_outputs", "message": "Prompt has no outputs",
                            "details": "the graph has no SaveImage or SaveVideo node to run", "extra_info": {}});
         return json_reply(req, 400, json!({"error": error, "node_errors": {}}));
+    }
+    // a loop in the links is refused here: the engine walks them
+    if let Some(Err(e)) = g.as_object().map(|nodes| crate::validate::dependencies(nodes, &outputs)) {
+        return refuse_prompt(req, "prompt_outputs_failed_validation", &e.to_string());
     }
     // ComfyUI's extra_data: the client's, its client_id, where it came from, less the sensitive
     // keys (rustyui keeps none of them), and when it was queued

@@ -76,6 +76,7 @@ mod torchcpu;
 mod unet;
 mod upscale;
 mod vae;
+mod validate;
 mod wan_vae;
 mod writer;
 

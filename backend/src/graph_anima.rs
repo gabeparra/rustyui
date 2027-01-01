@@ -212,7 +212,7 @@ impl Engine {
         } else if denoise <= 0.0 {
             return Ok(Val::Latent(lat.with(latent)));
         } else {
-            let all = disc.schedule(&scheduler, (steps as f64 / denoise) as usize, None)?;
+            let all = disc.schedule(&scheduler, crate::sampling::Discrete::total_steps(steps, denoise)?, None)?;
             all[all.len().saturating_sub(steps + 1)..].to_vec()
         };
         if !range.cut(&mut sigmas)? {

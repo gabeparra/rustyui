@@ -15,12 +15,24 @@ pub struct Discrete {
     log_sigmas: Vec<f32>,
     /// ModelSamplingDiscreteFlow's table (CONST): no log table, the timestep is sigma itself
     flow: bool,
+    /// V_PREDICTION: the model answers with v rather than with the noise
+    v: bool,
 }
 
 impl Discrete {
     /// ModelSamplingDiscrete for SDXL: scaled-linear betas 0.00085..0.012 over 1000 steps,
     /// computed in f64 and stored f32; the logs are torch's f64 log over the whole table (MKL).
     pub fn sdxl() -> Self {
+        Self::scaled_linear(false, false)
+    }
+
+    /// The same for a v-prediction checkpoint, with `zsnr` its last step at zero signal
+    /// (rescale_zero_terminal_snr_sigmas), as ComfyUI sets it up for a file with a `ztsnr` key
+    pub fn sdxl_v(zsnr: bool) -> Self {
+        Self::scaled_linear(true, zsnr)
+    }
+
+    fn scaled_linear(v: bool, zsnr: bool) -> Self {
         let betas: Vec<f64> = linspace_f64(0.00085f64.sqrt(), 0.012f64.sqrt(), 1000).into_iter().map(|b| b * b).collect();
         let mut acp = 1.0f64;
         let mut sigmas64 = vec![];
@@ -28,9 +40,20 @@ impl Discrete {
             acp *= 1.0 - b;
             sigmas64.push(((1.0 - acp) / acp).sqrt());
         }
+        if zsnr {
+            let mut bar: Vec<f64> = sigmas64.iter().map(|s| (1.0 / (s * s + 1.0)).sqrt()).collect();
+            let (first, last) = (bar[0], bar[bar.len() - 1]);
+            let stretch = first / (first - last);
+            for b in &mut bar {
+                *b = (*b - last) * stretch;
+                *b *= *b;
+            }
+            *bar.last_mut().unwrap() = 4.8973451890853435e-08;
+            sigmas64 = bar.into_iter().map(|b| ((1.0 - b) / b).sqrt()).collect();
+        }
         let sigmas = sigmas64.iter().map(|&s| s as f32).collect();
         let log_sigmas = ln_f64(&sigmas64).into_iter().map(|l| l as f32).collect();
-        Discrete { sigmas, log_sigmas, flow: false }
+        Discrete { sigmas, log_sigmas, flow: false, v }
     }
 
     /// ModelSamplingDiscreteFlow (Anima: shift 3, multiplier 1) as its set_parameters builds the
@@ -48,7 +71,7 @@ impl Discrete {
                 }
             })
             .collect();
-        Discrete { sigmas, log_sigmas: vec![], flow: true }
+        Discrete { sigmas, log_sigmas: vec![], flow: true, v: false }
     }
 
     /// ModelSamplingDiscreteFlow.percent_to_sigma, in Python floats: time_snr_shift(shift, 1 - p)
@@ -65,6 +88,19 @@ impl Discrete {
         } else {
             shift * t / (1.0 + (shift - 1.0) * t)
         }
+    }
+
+    /// calculate_denoised: the picture a model's output `out` (f32) stands for at `sigma`, for the
+    /// input `x`. EPS: x - out * sigma. V_PREDICTION (sigma_data 1), in ComfyUI's order of
+    /// operations: x / (sigma^2 + 1) - out * sigma / sqrt(sigma^2 + 1)
+    pub fn denoised(&self, x: &Tensor, out: &Tensor, sigma: f32) -> Result<Tensor> {
+        let at = |v: f32| Tensor::new(v, x.device());
+        let scaled = out.broadcast_mul(&at(sigma)?)?;
+        if !self.v {
+            return Ok((x - scaled)?);
+        }
+        let var = sigma * sigma + 1.0;
+        Ok((x.broadcast_div(&at(var)?)? - scaled.broadcast_div(&at(var.sqrt())?)?)?)
     }
 
     pub fn sigma_min(&self) -> f32 {
@@ -122,6 +158,14 @@ impl Discrete {
     /// sigma(t) with the table on the card (a loaded model's), CUDA's expf of the log
     pub fn sigma_on_card(&self, t: f32, dev: &Device) -> Result<f32> {
         Ok(torch_unary_math_f32(&[self.log_sigma(t)], UnaryMath::Exp, dev)?[0])
+    }
+
+    /// KSampler.set_steps: the whole schedule's length for `steps` of it at `denoise`. ComfyUI
+    /// builds all of it and keeps the end; one too long for memory is refused, not attempted.
+    pub fn total_steps(steps: usize, denoise: f64) -> Result<usize> {
+        let total = steps as f64 / denoise;
+        anyhow::ensure!(total <= 1e7, "denoise {denoise} is too small for {steps} steps: the whole schedule would have {total:.0}");
+        Ok(total as usize)
     }
 
     /// The sigmas a scheduler gives for `steps`. normal and sgm_uniform take sigma(t) where the
@@ -712,5 +756,35 @@ mod tests {
     fn cuda_sum_order_like_torch() {
         let v: Vec<f32> = (0..200).map(|i| ((i as f64 * 0.37).sin() * (1.0 + i as f64 / 7.0)) as f32).collect();
         assert_eq!(super::torch_cuda_sum_warp4(&v).to_bits(), 0x40286040);
+    }
+
+    #[test]
+    fn a_denoise_too_small_to_schedule_is_refused() {
+        assert_eq!(super::Discrete::total_steps(20, 0.4).unwrap(), 50);
+        assert_eq!(super::Discrete::total_steps(14, 0.35).unwrap(), 40);
+        for denoise in [1e-12, f64::MIN_POSITIVE, f64::NAN] {
+            assert!(super::Discrete::total_steps(20, denoise).is_err());
+        }
+    }
+
+    // ComfyUI's ModelSamplingDiscrete with zsnr and its V_PREDICTION on the CPU
+    #[test]
+    fn v_prediction_like_comfyui() {
+        let d = super::Discrete::sdxl_v(true);
+        let bits = |v: &[f32]| v.iter().fold(0u64, |h, x| h.wrapping_mul(1000003).wrapping_add(x.to_bits() as u64));
+        assert_eq!((bits(&d.sigmas), bits(&d.log_sigmas)), (5089635553295101786, 2199930792221328981));
+        assert_eq!(super::Discrete::sdxl_v(false).sigmas, super::Discrete::sdxl().sigmas);
+        let cpu = candle_core::Device::Cpu;
+        let (x, out) =
+            (candle_core::Tensor::new(&[3.5f32, -120.25], &cpu).unwrap(), candle_core::Tensor::new(&[0.3f32, -0.7], &cpu).unwrap());
+        for (sigma, want) in [
+            (0.03f32, [0x405f390bu32, 0xc2f03de4]),
+            (1.7, [0x3f24233c, 0xc1f27954]),
+            (14.6, [0xbe90df97, 0x3e0c270c]),
+            (4518.0, [0xbe999994, 0x3f3332d0]),
+        ] {
+            let got: Vec<u32> = d.denoised(&x, &out, sigma).unwrap().to_vec1::<f32>().unwrap().iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want, "sigma {sigma}");
+        }
     }
 }

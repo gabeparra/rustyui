@@ -148,7 +148,7 @@ pass. Change `ckpt_name` and `lora_name` to files you have.
 
 | Model | Status |
 |---|---|
-| SDXL checkpoints, including fine-tunes | Supported |
+| SDXL checkpoints, including fine-tunes | Supported, epsilon and v-prediction (with or without zero terminal SNR, read from the file as ComfyUI does). EDM models such as Playground v2.5 are refused |
 | kohya-format LoRAs (SDXL; LTX-2.3 DiT) | Supported, under the model's own module names or diffusers' |
 | Textual-inversion embeddings (SDXL) | Supported |
 | ESRGAN-family upscalers, old layout (such as Remacri) | Supported |

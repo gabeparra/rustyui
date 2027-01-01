@@ -1298,7 +1298,7 @@ impl Engine {
         let (seed, steps, cfg, denoise) = (s.seed, s.steps, s.cfg, s.denoise);
         let (sampler, scheduler) = (s.sampler.to_string(), s.scheduler.to_string());
         anyhow::ensure!(!pos.is_empty() && !neg.is_empty(), "KSampler: a side has no conditioning");
-        let disc = Discrete::sdxl();
+        let disc = self.model_sampling(m)?;
         // Returning to the same file through a new loader starts on the CPU,
         // even if its raw checkpoint bytes are still in the host cache.
         let card = m.sigmas_on_card.get().then_some(&self.dev);
@@ -1309,7 +1309,7 @@ impl Engine {
         } else if denoise <= 0.0 {
             return Ok((latent.clone(), latent.clone()));
         } else {
-            let total = (steps as f64 / denoise) as usize;
+            let total = Discrete::total_steps(steps, denoise)?;
             let all = disc.schedule(&scheduler, total, card)?;
             all[all.len().saturating_sub(steps + 1)..].to_vec()
         };
@@ -1711,6 +1711,16 @@ impl Engine {
             self.dev.synchronize()?;
         }
         Ok(())
+    }
+
+    /// What the checkpoint predicts and its sigma table, from the marker keys in the file, as
+    /// ComfyUI's SDXL.model_type reads them
+    fn model_sampling(&mut self, m: &Stack) -> Result<Discrete> {
+        let file = self.file(&m.ckpt)?;
+        if file.has("edm_vpred.sigma_max") || (file.has("edm_mean") && file.has("edm_std")) {
+            bail!("{} is an EDM model (as Playground v2.5 is), which rustyui does not run yet", m.ckpt.display());
+        }
+        Ok(if file.has("v_pred") { Discrete::sdxl_v(file.has("ztsnr")) } else { Discrete::sdxl() })
     }
 
     /// This model stack's UNet on the card: DynamicVRAM's fold of its LoRAs, or with `classic` the
@@ -2130,7 +2140,6 @@ impl Denoise for CfgDenoiser<'_> {
         let div = Tensor::new((sigma * sigma + 1.0).sqrt(), self.dev)?;
         let xc = x.broadcast_div(&div)?.to_dtype(DType::F16)?;
         let t = self.disc.timestep(sigma);
-        let sig = Tensor::new(sigma, self.dev)?;
         // a batch of b latents: each conditioning repeated to b (comfy.utils.repeat_to_batch_size),
         // cond's b then uncond's b in one call when they batch
         let b = x.dim(0)?;
@@ -2146,8 +2155,8 @@ impl Denoise for CfgDenoiser<'_> {
             let xb = Tensor::cat(&[&xc, &xc], 0)?;
             let out = self.call(&xb, &vec![t; 2 * b], ctx, y, &[1, 0])?;
             let (cond_out, uncond_out) = (out.narrow(0, b, b)?, out.narrow(0, 0, b)?);
-            let cond = (x - cond_out.broadcast_mul(&sig)?)?;
-            let uncond = (x - uncond_out.broadcast_mul(&sig)?)?;
+            let cond = self.disc.denoised(x, &cond_out, sigma)?;
+            let uncond = self.disc.denoised(x, &uncond_out, sigma)?;
             let cfg = Tensor::new(self.cfg, self.dev)?;
             let out = (&uncond + (&cond - &uncond)?.broadcast_mul(&cfg)?)?;
             self.last_uncond = Some(uncond);
@@ -2167,7 +2176,7 @@ impl Denoise for CfgDenoiser<'_> {
         let (_, ctx, y) = self.rep.as_ref().unwrap();
         if self.skip_uncond {
             let cond_out = self.call(&xc, &vec![t; b], &ctx[0], &y[0], &[0])?;
-            let cond = (x - cond_out.broadcast_mul(&sig)?)?;
+            let cond = self.disc.denoised(x, &cond_out, sigma)?;
             let uncond = x.zeros_like()?;
             let cfg = Tensor::new(self.cfg, self.dev)?;
             let out = (&uncond + (&cond - &uncond)?.broadcast_mul(&cfg)?)?;
@@ -2176,8 +2185,8 @@ impl Denoise for CfgDenoiser<'_> {
         }
         let (cond_out, uncond_out) =
             (self.call(&xc, &vec![t; b], &ctx[0], &y[0], &[0])?, self.call(&xc, &vec![t; b], &ctx[1], &y[1], &[1])?);
-        let cond = (x - cond_out.broadcast_mul(&sig)?)?;
-        let uncond = (x - uncond_out.broadcast_mul(&sig)?)?;
+        let cond = self.disc.denoised(x, &cond_out, sigma)?;
+        let uncond = self.disc.denoised(x, &uncond_out, sigma)?;
         let cfg = Tensor::new(self.cfg, self.dev)?;
         let out = (&uncond + (&cond - &uncond)?.broadcast_mul(&cfg)?)?;
         self.last_uncond = Some(uncond);
@@ -2373,7 +2382,6 @@ impl Denoise for MultiCondDenoiser<'_> {
         let div = Tensor::new((sigma * sigma + 1.0).sqrt(), self.dev)?;
         let xc = x.broadcast_div(&div)?.to_dtype(DType::F16)?;
         let t = self.disc.timestep(sigma);
-        let sig = Tensor::new(sigma, self.dev)?;
         let b = x.dim(0)?;
         let mut sum = [x.zeros_like()?, x.zeros_like()?];
         let mut count = [Tensor::full(1e-37f32, x.shape(), self.dev)?, Tensor::full(1e-37f32, x.shape(), self.dev)?];
@@ -2443,7 +2451,7 @@ impl Denoise for MultiCondDenoiser<'_> {
                 let out = unet.forward_couple(&xb, &ts, &ctx, &y, ctrl.as_ref(), cc.as_ref(), self.dev)?;
                 for (k, &e) in batch.iter().enumerate() {
                     let en = &entries[e];
-                    let den = (x - out.narrow(0, k * b, b)?.broadcast_mul(&sig)?)?;
+                    let den = self.disc.denoised(x, &out.narrow(0, k * b, b)?, sigma)?;
                     let s = en.side;
                     match &en.mult {
                         Some(mult) => {

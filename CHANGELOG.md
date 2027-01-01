@@ -59,6 +59,13 @@ All notable changes to rustyui are listed here. The format follows
 
 ### Fixed
 
+- v-prediction SDXL checkpoints render as in ComfyUI, zero terminal SNR included. They came
+  out as noise before. EDM checkpoints are refused instead of rendering noise.
+- A graph that loops back on itself is refused with a 400. It could overflow the stack and
+  end the server.
+- A denoise so small that its whole schedule would not fit in memory is refused.
+- A stop sent just as a prompt starts is no longer lost.
+- Videos in the graph view's queue and viewer keep to their frames.
 - SDXL tracks CLIP LoRA rounding and the sampling schedule with the checkpoint loader.
   `--independent` starts each graph with a fresh schedule while preserving the order of
   samplers within a graph.

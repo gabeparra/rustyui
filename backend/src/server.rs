@@ -339,8 +339,9 @@ fn wake(srv: &Arc<Server>, s: &mut State) {
     }
 }
 
-/// The engine recurses along a graph's links, to 10,000 nodes deep (Engine::signature, under a KiB
-/// a node): more than a thread's usual 2 MiB holds. Only what is used takes memory.
+/// The engine recurses along a graph's links (Engine::signature, under a KiB a node), as deep as
+/// validate.rs lets a graph be: more than a thread's usual 2 MiB holds. Only what is used takes
+/// memory.
 const SESSION_STACK: usize = 64 << 20;
 
 struct SessionEnd {

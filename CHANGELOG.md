@@ -63,7 +63,7 @@ All notable changes to rustyui are listed here. The format follows
   out as noise before. EDM checkpoints are refused instead of rendering noise.
 - A graph that loops back on itself is refused with a 400. It could overflow the stack and
   end the server. So could a loop among nodes the output does not need, or a very long
-  chain of nodes; both render now.
+  chain of nodes. Those render now, up to 5,000 nodes in a row.
 - A denoise so small that its whole schedule would not fit in memory is refused.
 - A stop sent just as a prompt starts is no longer lost.
 - Videos in the graph view's queue and viewer keep to their frames.

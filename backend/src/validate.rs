@@ -1,7 +1,7 @@
 //! Checks a graph before anything walks it.
 
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A node id as a link gives it: text, or a number from some tools.
 fn link_id(id: &Value) -> String {
@@ -18,18 +18,31 @@ fn as_link(v: &Value) -> Option<(&Value, &Value)> {
     }
 }
 
+/// The nodes a node's inputs link to.
+fn links(node: &Value) -> impl Iterator<Item = String> + '_ {
+    node["inputs"].as_object().into_iter().flat_map(Map::values).filter_map(as_link).map(|(from, _)| link_id(from))
+}
+
+/// The longest chain of nodes a graph may have. The engine recurses along the links in places, at
+/// under a KiB a node, and the command line runs it on a main thread's 8 MiB.
+const MAX_DEPTH: usize = 5_000;
+
 /// The nodes `outputs` need, themselves included. Walks without recursion: even a large cycle must
 /// be refused before the engine starts recursing or loading models.
 pub fn dependencies(graph: &Map<String, Value>, outputs: &[String]) -> anyhow::Result<Vec<String>> {
-    let (mut done, mut active) = (HashSet::new(), HashSet::new());
+    // the nodes walked, each with the length of the longest chain that ends in it
+    let mut done: HashMap<String, usize> = HashMap::new();
+    let mut active = HashSet::new();
     let mut stack: Vec<(String, bool)> = outputs.iter().map(|id| (id.clone(), false)).collect();
     while let Some((id, leaving)) = stack.pop() {
         if leaving {
             active.remove(&id);
-            done.insert(id);
+            let above = links(&graph[&id]).filter_map(|from| done.get(&from)).max().copied().unwrap_or(0);
+            anyhow::ensure!(above < MAX_DEPTH, "the chain of nodes up to node {id} is longer than {MAX_DEPTH}");
+            done.insert(id, above + 1);
             continue;
         }
-        if done.contains(&id) {
+        if done.contains_key(&id) {
             continue;
         }
         // a link to no node is the engine's to report
@@ -38,13 +51,9 @@ pub fn dependencies(graph: &Map<String, Value>, outputs: &[String]) -> anyhow::R
             anyhow::bail!("cycle in the dependencies of node {id}");
         }
         stack.push((id, true));
-        for input in node["inputs"].as_object().into_iter().flat_map(Map::values) {
-            if let Some((from, _)) = as_link(input) {
-                stack.push((link_id(from), false));
-            }
-        }
+        stack.extend(links(node).map(|from| (from, false)));
     }
-    let mut ids: Vec<String> = done.into_iter().collect();
+    let mut ids: Vec<String> = done.into_keys().collect();
     ids.sort();
     Ok(ids)
 }
@@ -73,14 +82,23 @@ mod tests {
     }
 
     #[test]
-    fn a_long_chain_is_walked_without_recursion() {
-        let mut graph = Map::new();
-        for i in 0..200_000 {
-            graph.insert(i.to_string(), json!({"inputs": {"a": [(i + 1) % 200_000, 0]}}));
-        }
-        assert!(dependencies(&graph, &["0".into()]).is_err());
-        graph["199999"] = json!({"inputs": {}});
-        assert_eq!(dependencies(&graph, &["0".into()]).unwrap().len(), 200_000);
+    fn a_chain_is_walked_without_recursion_and_kept_to_a_length_the_engine_can_follow() {
+        let chain = |n: usize| {
+            let node = |i: usize| if i + 1 < n { json!({"inputs": {"a": [i + 1, 0]}}) } else { json!({"inputs": {}}) };
+            (0..n).map(|i| (i.to_string(), node(i))).collect::<Map<_, _>>()
+        };
+        let out = ["0".to_string()];
+        assert_eq!(dependencies(&chain(MAX_DEPTH), &out).unwrap().len(), MAX_DEPTH);
+        assert!(dependencies(&chain(MAX_DEPTH + 1), &out).unwrap_err().to_string().contains("longer than"));
+        let mut long = chain(200_000);
+        assert!(dependencies(&long, &out).is_err());
+        long["199999"] = json!({"inputs": {"a": ["0", 0]}});
+        assert!(dependencies(&long, &out).unwrap_err().to_string().contains("cycle"));
+        // wide is not deep: many nodes sharing a few
+        let mut wide: Map<String, Value> = (1..20_000).map(|i| (i.to_string(), json!({"inputs": {"a": ["20000", 0]}}))).collect();
+        wide.insert("20000".into(), json!({"inputs": {}}));
+        wide.insert("0".into(), json!({"inputs": (1..20_000).map(|i| (format!("i{i}"), json!([i, 0]))).collect::<Map<_, _>>()}));
+        assert_eq!(dependencies(&wide, &out).unwrap().len(), 20_001);
     }
 
     #[test]

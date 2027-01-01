@@ -2592,16 +2592,17 @@ impl Engine {
         if outputs.is_empty() {
             bail!("the graph has no SaveImage or SaveVideo node");
         }
-        // the walks below recurse along the links
-        crate::validate::dependencies(&self.graph, &outputs)?;
+        // The walks below recurse along the links, so they keep to the nodes this run needs: a loop
+        // among those is refused here, and one elsewhere in the graph is never followed.
+        let needed = crate::validate::dependencies(&self.graph, &outputs)?;
         // ComfyUI's execution_cached: the nodes whose outputs the last graphs left in the cache
-        let ids: Vec<String> = self.graph.keys().cloned().collect();
         if self.sdxl.phased {
             sdxl::validate_phased(&self.graph)?;
         }
         self.final_upscale = self.sdxl.half_final.then(|| sdxl::final_upscale(&self.graph, &outputs)).transpose()?;
         let text = self.sdxl.independent.then(|| self.prepare_independent(&outputs)).transpose()?;
-        let cached: Vec<String> = ids.into_iter().filter(|id| self.signature(id, 0).is_ok_and(|s| self.cache.contains_key(&s))).collect();
+        let cached: Vec<String> =
+            needed.into_iter().filter(|id| self.signature(id, 0).is_ok_and(|s| self.cache.contains_key(&s))).collect();
         crate::progress::cached(&cached);
         let mut result = vec![];
         let order = self.comfy_order(&outputs)?;

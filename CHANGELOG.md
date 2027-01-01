@@ -62,7 +62,8 @@ All notable changes to rustyui are listed here. The format follows
 - v-prediction SDXL checkpoints render as in ComfyUI, zero terminal SNR included. They came
   out as noise before. EDM checkpoints are refused instead of rendering noise.
 - A graph that loops back on itself is refused with a 400. It could overflow the stack and
-  end the server.
+  end the server. So could a loop among nodes the output does not need, or a very long
+  chain of nodes; both render now.
 - A denoise so small that its whole schedule would not fit in memory is refused.
 - A stop sent just as a prompt starts is no longer lost.
 - Videos in the graph view's queue and viewer keep to their frames.

@@ -339,6 +339,10 @@ fn wake(srv: &Arc<Server>, s: &mut State) {
     }
 }
 
+/// The engine recurses along a graph's links, to 10,000 nodes deep (Engine::signature, under a KiB
+/// a node): more than a thread's usual 2 MiB holds. Only what is used takes memory.
+const SESSION_STACK: usize = 64 << 20;
+
 struct SessionEnd {
     why: String,
     ending: Instant,
@@ -356,7 +360,8 @@ fn worker(srv: Arc<Server>) {
     'sessions: loop {
         let SessionEnd { why, ending, checkpoints } = {
             let srv = srv.clone();
-            thread::spawn(move || run_jobs(&srv, files)).join().unwrap_or_else(|_| SessionEnd {
+            let session = thread::Builder::new().name("session".into()).stack_size(SESSION_STACK);
+            session.spawn(move || run_jobs(&srv, files)).expect("starting a session").join().unwrap_or_else(|_| SessionEnd {
                 why: "a job panicked".into(),
                 ending: Instant::now(),
                 checkpoints: vec![],

@@ -48,7 +48,8 @@ struct Replay {
     x: Tensor,
     emb: Tensor,
     output: Tensor,
-    context: ContextKey,
+    /// None while the prompt's keys and values are being replaced
+    context: Option<ContextKey>,
     ctx_shape: Vec<usize>,
     // The only prompt inputs to forward_embedded are the preprojected
     // cross-attention keys and values. Their addresses must remain stable.
@@ -152,10 +153,12 @@ impl Replay {
             Ok(output.slice_set(&out, 0, 0)?)
         })?;
         eprintln!("[graph] captured {:?} in {:.3}s", x.dims(), start.elapsed().as_secs_f64());
-        Ok(Self { stream: stream.clone(), graph, x, emb, output, context: key, ctx_shape: ctx.dims().to_vec(), kv })
+        Ok(Self { stream: stream.clone(), graph, x, emb, output, context: Some(key), ctx_shape: ctx.dims().to_vec(), kv })
     }
 
     fn refresh(&mut self, ctx: &Tensor, key: ContextKey) -> Result<()> {
+        // a copy that fails partway must not leave the old prompt's name on mixed contents
+        self.context = None;
         KV.with(|cell| -> Result<()> {
             let cache = cell.borrow();
             let cache = cache.as_ref().context("missing KV cache")?;
@@ -166,7 +169,7 @@ impl Replay {
             }
             Ok(())
         })?;
-        self.context = key;
+        self.context = Some(key);
         Ok(())
     }
 }
@@ -197,7 +200,7 @@ impl Unet {
         }
         let mut entries = self.replay.entries.borrow_mut();
         let index = entries.iter().position(|r| r.x.shape() == x.shape() && r.ctx_shape == ctx.dims());
-        let refresh = index.is_none_or(|i| entries[i].context != key);
+        let refresh = index.is_none_or(|i| entries[i].context != Some(key));
         // Warm all plans and projection tensors before starting capture.
         // A new prompt of the same length must also populate its own K/V
         // cache before copying anything into the recorded addresses.

@@ -480,7 +480,7 @@ See [Checking SDXL speed and image fidelity](docs/sdxl-validation.md) for a
 comparison procedure and commands for the optional GPU tests.
 
 `run`, `from-png` and `serve` accept the same image settings. With no flags, rustyui keeps
-the usual session schedule, releases CLIP before sampling and uses full-precision ESRGAN.
+the usual session schedule, keeps CLIP while there is room and uses full-precision ESRGAN.
 The two supported CUDA reductions use the CPU filter coefficients. Other sizes and layouts
 still go through the existing resize path.
 
@@ -488,7 +488,7 @@ still go through the existing resize path.
 |---|---|
 | `--phased` | For one graph with several single-pass text-to-image outputs, encode the prompts, sample the latents, then release the UNet before decoding. This delays the first image. Separate queue entries stay separate. |
 | `--keep-unet` | Use the measured memory estimates for a single full-frame 1536×1536 VAE encode or decode. The normal eviction and out-of-memory retry still apply. |
-| `--park-unet` | Keep one folded SDXL UNet in system RAM (about 5 GiB) and release the GPU weights for decode. The next sampler restores them. A different checkpoint or model LoRA stack replaces the copy. Classic hook loads bypass it. |
+| `--park-unet` | Keep one folded SDXL UNet in system RAM (about 5 GiB) and release the GPU weights for decode. CLIP is released before sampling too. The next sampler restores them. A different checkpoint or model LoRA stack replaces the copy. Classic hook loads bypass it. |
 | `--pin-unet` | Like parking, with asynchronous transfers for large weights. Allows up to 5 GiB of page-locked RAM when at least 21 GiB is available. Set `RUSTYUI_NO_PIN=1` to keep the copy pageable. |
 | `--independent` | Start each graph with a fresh sampling schedule. Reuse unchanged text conditioning as an ordered group. A second sampler in the same graph still sees the model on CUDA. Use this for separate prompts that should match separate launches on the same GPU. |
 | `--cuda-graph` | Capture the fixed-shape part of the SDXL denoiser and replay it on later steps. Keeps up to two shapes per resident UNet. Capture has an upfront cost. Plain batched guidance and positive-only sampling can use it. ControlNet, regional conditioning, split guidance, profiling and unsupported shapes use ordinary execution. |

@@ -1328,9 +1328,9 @@ impl Engine {
         // CFGGuider.inner_set_conds: a conditioning with hooks swaps the model for the classic
         // ModelPatcher's copy of it (DynamicVRAM does not run hooks)
         let classic = all.iter().any(|c| c.props.hooks.is_some());
-        // A second seed can reuse the embeddings and denoiser. Release the two
-        // encoders before loading the UNet, even when it is already resident.
-        if self.clip.take().is_some() {
+        // The text encoders stay for the next prompt while there is room (make_room lets them go
+        // before the UNet). The policies that save memory let them go here.
+        if matches!(self.sdxl.unet, UnetPolicy::Park | UnetPolicy::Pin) && self.clip.take().is_some() {
             self.dev.synchronize()?;
         }
         self.load_unet(m, classic)?;

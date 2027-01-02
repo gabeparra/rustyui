@@ -16,7 +16,7 @@ opens in ComfyUI.
 bun install --frozen-lockfile            # once, and again when bun.lock changes
 bun run dev       # http://127.0.0.1:5173/ with hot reload; API calls go to the backend on :8190
 bun run build     # type-check, then bundle into dist/
-node --experimental-strip-types --test tests/forge.test.ts   # the form's graph and PNG Info tests
+bun test          # everything in tests/
 ```
 
 After `bun run build`, build the backend again (see the root README): it compiles in whatever
@@ -123,6 +123,7 @@ LiteGraph's controls, as in ComfyUI:
 | `src/components/QueuePanel.vue` | the queue and history |
 | `src/api.ts` | the backend's routes and what they answer |
 | `tests/forge.test.ts` | the form's graphs, LoRA tags and PNG Info round trips |
+| `tests/*.test.ts`, the others | the graph view: undo, polling, opening files, the check before queueing, and whose picture goes where |
 
 ## What it asks the backend for
 

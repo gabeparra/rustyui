@@ -998,9 +998,8 @@ A new node keeps ComfyUI's class name, inputs, widget order, defaults and output
 definition from ComfyUI's `/object_info` (`backend/refs/object_info_ref.py`), and comes with a check
 against a capture from ComfyUI, as the scripts in [`backend/refs/`](backend/refs/README.md) do, or a
 graph that [`dev/check.py`](dev/check.py) renders in both engines with every value equal.
-Run `cargo test --release -p rustyui-backend`, the editor's tests
-(`cd frontend && node --experimental-strip-types --test tests/forge.test.ts`) and the node pack's
-(`python3 -m unittest discover -s comfyui-rustyui/tests`) before sending a change.
+Run `cargo test --release -p rustyui-backend`, the editor's tests (`cd frontend && bun test`) and
+the node pack's (`python3 -m unittest discover -s comfyui-rustyui/tests`) before sending a change.
 
 ## Models
 

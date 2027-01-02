@@ -50,7 +50,7 @@ CI runs these on every pull request; please run them locally first:
 cargo fmt -p rustyui-backend --check
 cargo clippy --release -p rustyui-backend --no-deps -- -D warnings
 cargo test --release -p rustyui-backend
-(cd frontend && bun run typecheck && bun run build && node --experimental-strip-types --test tests/forge.test.ts)
+(cd frontend && bun run typecheck && bun run build && bun test)
 python3 -m unittest discover -s comfyui-rustyui/tests
 ```
 

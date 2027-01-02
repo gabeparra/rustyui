@@ -30,7 +30,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run build
-      - run: node --experimental-strip-types --test tests/forge.test.ts
+      - run: bun test
 
   node-pack:
     name: ComfyUI node pack (comfyui-rustyui/)

@@ -30,7 +30,7 @@ function ago(t: number): string {
   <aside class="panel">
     <div class="phead">
       <span>Queue and history</span>
-      <button v-if="waiting.length > 1" title="Stop the running prompt and empty the queue" @click="emit('cancel', waiting)">Cancel all {{ waiting.length }}</button>
+      <button v-if="waiting.length > 1" title="Stop the running prompt and empty the queue" :disabled="waiting.every((id) => stopping.has(id))" @click="emit('cancel', waiting)">Cancel all {{ waiting.length }}</button>
       <span v-else class="pcount">{{ items.length || '' }}</span>
     </div>
     <div class="hist">

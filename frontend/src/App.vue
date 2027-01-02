@@ -229,29 +229,34 @@ async function queue() {
 
 async function queueTimes() {
   const times = Math.max(1, Math.min(64, Math.floor(batch.value) || 1))
-  for (let i = 0; i < times; i++) {
-    // built again each time: the seeds move after each one, as ComfyUI's do
-    const from = sheet
-    const { prompt, problems, faulty } = graphToPrompt(graph)
-    markFaulty(faulty)
-    if (problems.length) return toast(problems.join('\n'), 'error', 15000)
-    try {
-      const r = await api('/prompt', {
-        method: 'POST',
-        body: { prompt, title: titleOf(prompt), extra_data: { extra_pnginfo: { workflow: graph.serialize() } } },
-      })
-      jobs.add(r.prompt_id, from)
-      if (sheet !== from) break // another graph was opened meanwhile: its seeds are not ours to move
-      remember()
-      advanceSeeds(graph)
-      undo.amend({ json: JSON.stringify(graph.serialize()), sheet })
-    } catch (e: any) {
-      if (e instanceof ApiError && sheet === from) markFaulty(e.nodes)
-      return toast(e.message, 'error', 15000)
+  let sent = 0
+  try {
+    for (let i = 0; i < times; i++) {
+      // built again each time: the seeds move after each one, as ComfyUI's do
+      const from = sheet
+      const { prompt, problems, faulty } = graphToPrompt(graph)
+      markFaulty(faulty)
+      if (problems.length) return toast(problems.join('\n'), 'error', 15000)
+      try {
+        const r = await api('/prompt', {
+          method: 'POST',
+          body: { prompt, title: titleOf(prompt), extra_data: { extra_pnginfo: { workflow: graph.serialize() } } },
+        })
+        jobs.add(r.prompt_id, from)
+        sent++
+        if (sheet !== from) break // another graph was opened meanwhile: its seeds are not ours to move
+        remember()
+        advanceSeeds(graph)
+        undo.amend({ json: JSON.stringify(graph.serialize()), sheet })
+      } catch (e: any) {
+        if (e instanceof ApiError && sheet === from) markFaulty(e.nodes)
+        return toast(e.message, 'error', 15000)
+      }
     }
+    toast(sent > 1 ? `${sent} queued` : 'queued', 'ok', 2000)
+  } finally {
+    if (sent) poller.kick()
   }
-  toast(times > 1 ? `${times} queued` : 'queued', 'ok', 2000)
-  poller.kick()
 }
 
 async function cancel(ids: string[]) {
@@ -362,12 +367,19 @@ async function writePrompt() {
   const widget = node?.widgets?.find((w: any) => w.name === 'text') as any
   if (!widget) return toast('there is no prompt node to write into', 'error')
   if (!idea.value.trim() && !String(widget.value ?? '').trim()) return toast('write an idea first', 'error')
+  const from = sheet
   writing.value = true
   try {
     const r = await ui('/write', { method: 'POST', body: { idea: idea.value.trim(), prompt: String(widget.value ?? '') } })
+    // another graph opened, or this node left the canvas, while the writer ran
+    if (sheet !== from || graph.getNodeById(node!.id) !== node) {
+      toast('the writer finished, but that graph is no longer open', 'info', 4000)
+      return
+    }
     remember() // so that Undo brings the prompt before it back
     widget.value = r.prompt
     graph.setDirtyCanvas(true, true)
+    remember()
     toast(`written in ${r.seconds.toFixed(1)} s into "${node!.title}"`, 'ok', 3000)
   } catch (e: any) {
     toast(`the writer: ${e.message}`, 'error', 12000)
@@ -452,8 +464,11 @@ function travel(forward: boolean) {
 }
 
 let pressed = false
-function onPress() {
-  pressed = true
+function onPress(e: PointerEvent) {
+  if (e.button === 0) pressed = true
+}
+function onBlur() {
+  pressed = false
 }
 /** a drag, a click or a key is over: LiteGraph has changed what it will by the next frame */
 function onRelease(e: Event) {
@@ -511,6 +526,7 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey)
   window.addEventListener('pagehide', remember)
   window.addEventListener('pointerdown', onPress, true)
+  window.addEventListener('blur', onBlur)
   for (const ev of ['pointerup', 'pointercancel', 'keyup']) window.addEventListener(ev, onRelease, true)
   document.addEventListener('visibilitychange', onVisible)
   await start()
@@ -527,6 +543,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('pagehide', remember)
   window.removeEventListener('pointerdown', onPress, true)
+  window.removeEventListener('blur', onBlur)
   for (const ev of ['pointerup', 'pointercancel', 'keyup']) window.removeEventListener(ev, onRelease, true)
   document.removeEventListener('visibilitychange', onVisible)
 })

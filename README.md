@@ -429,15 +429,22 @@ After installing a new build, `systemctl --user stop rustyui-backend`: the next 
 ### Inside ComfyUI
 
 The node pack in [`comfyui-rustyui/`](comfyui-rustyui/README.md) adds one node to ComfyUI, **Run
-on rustyui**. Put it in any workflow and queue as usual: ComfyUI sends the workflow to the engine,
-unloads its own models while the engine renders, and shows the pictures or video on that node and
-in its queue. Switch the node off to render in ComfyUI again. It needs nothing beyond ComfyUI and
+on rustyui**. Put it in any workflow and queue as usual: if the engine is not already running, the
+node pack starts `rustyui-backend` itself with ComfyUI's own models and output folders, unloads
+ComfyUI's models while the engine renders, and shows the pictures or video on that node and in its
+queue. The started backend unloads after 90 s idle and exits after 120 s idle. Switch the node off
+to render in ComfyUI again. It needs nothing beyond ComfyUI, a built `rustyui-backend` binary and
 Python's standard library.
 
 ```bash
-ln -s ~/rustyui/comfyui-rustyui /path/to/ComfyUI/custom_nodes/comfyui-rustyui   # then restart ComfyUI
-rustyui-backend serve --models /path/to/ComfyUI/models --out /path/to/ComfyUI/output
+ln -s ~/rustyui/comfyui-rustyui /path/to/ComfyUI/custom_nodes/comfyui-rustyui
 ```
+
+Restart ComfyUI and add **Run on rustyui** to a workflow. The binary must already be built and
+findable (`RUSTYUI_BACKEND`, on `PATH`, in `~/.local/bin/rustyui-backend`, or in the symlinked
+checkout's `target/release/` or `target-dev/release/`). Running the backend as a systemd service
+([Running as a service](#running-as-a-service)) is optional; if a backend is already answering on
+that URL, the node pack uses it instead of starting another copy.
 
 With the engine writing into ComfyUI's output folder, both programs keep their results in one
 place. The whole workflow runs in the engine, so every node in it has to be one rustyui runs

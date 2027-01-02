@@ -20,8 +20,8 @@ RUN = "RustyUIRun"
 class RustyUIBackend:
     DESCRIPTION = (
         "Runs this whole workflow on rustyui-backend instead of ComfyUI. Add one anywhere and queue as "
-        "usual; the pictures and videos it makes show here and land in ComfyUI's output folder. "
-        "Turn it off to run the workflow in ComfyUI again."
+        "usual; for loopback URLs the backend starts automatically, and the pictures and videos it makes "
+        "show here and land in ComfyUI's output folder. Turn it off to run the workflow in ComfyUI again."
     )
     CATEGORY = "rustyui"
     RETURN_TYPES = ()
@@ -32,7 +32,7 @@ class RustyUIBackend:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "url": ("STRING", {"default": DEFAULT_URL, "tooltip": "where rustyui-backend serve listens"}),
+                "url": ("STRING", {"default": DEFAULT_URL, "tooltip": "where rustyui-backend listens (loopback URLs are started automatically)"}),
                 "enabled": ("BOOLEAN", {"default": True, "tooltip": "off: the workflow runs in ComfyUI"}),
                 "timeout": ("INT", {"default": 3600, "min": 10, "max": 86400, "tooltip": "seconds before giving up"}),
             }
@@ -41,6 +41,26 @@ class RustyUIBackend:
     def run(self, **_):
         # only reached when the prompt handler did not run (it always rewrites or removes this node)
         raise RuntimeError("rustyui's prompt handler is not installed; restart ComfyUI")
+
+
+def _models_dir(folder_paths):
+    """ComfyUI's models directory from folder_paths, without modifying any ComfyUI files."""
+    models = getattr(folder_paths, "models_dir", None)
+    if models:
+        return models
+    base = getattr(folder_paths, "base_path", None)
+    if base:
+        return os.path.join(base, "models")
+    get_paths = getattr(folder_paths, "get_folder_paths", None)
+    if callable(get_paths):
+        for kind in ("checkpoints", "loras", "vae"):
+            try:
+                dirs = get_paths(kind)
+            except KeyError:
+                dirs = []
+            if dirs:
+                return os.path.dirname(os.path.normpath(dirs[0]))
+    return None
 
 
 class RustyUIRun:
@@ -69,14 +89,26 @@ class RustyUIRun:
         # both programs share the card: let ComfyUI's models go before rustyui loads its own
         mm.unload_all_models()
         mm.soft_empty_cache()
-        pid = client.queue(url, json.loads(graph), extra_pnginfo)
+        models = _models_dir(folder_paths)
+        out, tmp = folder_paths.get_output_directory(), folder_paths.get_temp_directory()
+        try:
+            pid = client.queue(
+                url,
+                json.loads(graph),
+                extra_pnginfo,
+                models_dir=models,
+                output_dir=out,
+                interrupted=mm.processing_interrupted,
+            )
+        except client.RustyError:
+            mm.throw_exception_if_processing_interrupted()
+            raise
         bar = ProgressBar(1)
         entry = client.wait(url, pid, timeout, mm.processing_interrupted, lambda v, total: bar.update_absolute(v, total))
         if entry is None:
             mm.throw_exception_if_processing_interrupted()
             raise client.RustyError("interrupted")
         files, animated = client.outputs(entry)
-        out, tmp = folder_paths.get_output_directory(), folder_paths.get_temp_directory()
         shown = [client.place(client.fetch(url, item), item, out, tmp) for item in files]
         ui = {"images": shown}
         if animated:
@@ -103,7 +135,7 @@ def on_prompt(json_data):
         json_data["prompt"] = rest
         return json_data
     run = {
-        "url": str(_scalar(inputs, "url", DEFAULT_URL)),
+        "url": str(_scalar(inputs, "url", DEFAULT_URL)).strip() or DEFAULT_URL,
         "graph": json.dumps(rest),
         "timeout": int(_scalar(inputs, "timeout", 3600)),
     }

@@ -1,18 +1,41 @@
-"""Talking to rustyui-backend: queue a graph, follow it to the end, fetch what it made and place it
-where ComfyUI looks for outputs. Standard library only, so it is tested without ComfyUI
-(tests/test_client.py)."""
+"""Talking to rustyui-backend: start it on demand for loopback URLs, queue a graph, follow it to
+the end, fetch what it made and place it where ComfyUI looks for outputs. Standard library only,
+so it is tested without ComfyUI (tests/test_client.py)."""
 
+import ipaddress
 import json
+import logging
 import os
+import shutil
+import subprocess
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
+START_TIMEOUT = 30
+IDLE_SECONDS = 90
+EXIT_IDLE_SECONDS = 120
+
+_PACK_DIR = os.path.dirname(os.path.abspath(__file__))
+_START_LOCKS_GUARD = threading.Lock()
+_START_LOCKS = {}
+
 
 class RustyError(Exception):
     """Something rustyui-backend refused or reported, worded for the person who queued the graph."""
+
+
+class _Unreachable(RustyError):
+    """Backend could not be reached at the transport level (not an HTTP status reply)."""
+
+    def __init__(self, message, reason, timed_out=False):
+        super().__init__(message)
+        self.reason = reason
+        self.timed_out = timed_out
 
 
 def _message(raw):
@@ -43,7 +66,7 @@ def _message(raw):
 def _call(url, path, body=None, timeout=30):
     data = None if body is None else json.dumps(body).encode()
     headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url.rstrip("/") + path, data=data, headers=headers)
+    req = urllib.request.Request(url.strip().rstrip("/") + path, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
@@ -52,9 +75,11 @@ def _call(url, path, body=None, timeout=30):
         raise RustyError(_message(raw) or f"rustyui-backend answered HTTP {e.code} to {path}") from None
     except (urllib.error.URLError, OSError) as e:
         reason = getattr(e, "reason", e)
-        raise RustyError(
-            f"rustyui-backend is not answering at {url} ({reason}). Start it with "
-            "`rustyui-backend serve --models <ComfyUI>/models --out <ComfyUI>/output`, or set the node's url."
+        timed_out = isinstance(e, TimeoutError) or isinstance(reason, TimeoutError)
+        raise _Unreachable(
+            f"rustyui-backend is not answering at {url} ({reason})",
+            reason=reason,
+            timed_out=timed_out,
         ) from None
 
 
@@ -63,14 +88,294 @@ def _json(url, path, body=None, timeout=30):
     return json.loads(raw) if raw else {}
 
 
-def queue(url, graph, extra_pnginfo=None):
+def loopback_listen(url):
+    """If url is an HTTP loopback URL, returns its host:port string for --listen; else None."""
+    try:
+        parsed = urllib.parse.urlsplit((url or "").strip())
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return None
+    if port is None:
+        port = 80
+    elif not (1 <= port <= 65535):
+        return None
+    host = parsed.hostname
+    if host.lower() == "localhost":
+        return f"localhost:{port}"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if not ip.is_loopback:
+        return None
+    return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+
+
+def _is_executable(path):
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _expand_home(path, home):
+    if home and (path == "~" or path.startswith("~/")):
+        return os.path.join(home, path[2:]) if path.startswith("~/") else home
+    return os.path.expanduser(path)
+
+
+def find_backend(env=None, home=None, pack_dir=None):
+    """Finds the rustyui-backend executable. Returns (path_or_None, checked_locations).
+
+    Search order:
+    1. RUSTYUI_BACKEND environment variable
+    2. PATH (rustyui-backend)
+    3. ~/.local/bin/rustyui-backend
+    4. Repo-relative build paths when the pack is in or symlinked into a rustyui checkout:
+       target/release/rustyui-backend, target-dev/release/rustyui-backend
+    """
+    use_env = os.environ if env is None else env
+    checked = []
+
+    resolved_home = home
+    if resolved_home is None:
+        if "HOME" in use_env:
+            resolved_home = use_env["HOME"]
+        elif env is None:
+            resolved_home = os.path.expanduser("~")
+
+    configured = (use_env.get("RUSTYUI_BACKEND") or "").strip()
+    if configured:
+        candidate = _expand_home(configured, resolved_home)
+        if _is_executable(candidate):
+            return candidate, [f"RUSTYUI_BACKEND ({candidate})"]
+        if os.path.sep not in configured and (not os.path.altsep or os.path.altsep not in configured):
+            found = shutil.which(configured, path=use_env.get("PATH", ""))
+            if found and _is_executable(found):
+                return found, [f"RUSTYUI_BACKEND ({found})"]
+        checked.append(f"RUSTYUI_BACKEND={configured}")
+        return None, checked
+    checked.append("RUSTYUI_BACKEND (unset)")
+
+    path_env = use_env.get("PATH", "")
+    checked.append("PATH")
+    found = shutil.which("rustyui-backend", path=path_env)
+    if found and _is_executable(found):
+        return found, checked
+
+    if resolved_home and resolved_home != "~":
+        local_bin = os.path.join(resolved_home, ".local", "bin", "rustyui-backend")
+        checked.append(local_bin)
+        if _is_executable(local_bin):
+            return local_bin, checked
+
+    raw_pack = os.path.abspath(pack_dir if pack_dir is not None else _PACK_DIR)
+    real_pack = os.path.realpath(raw_pack)
+    repo_dir = os.path.dirname(real_pack)
+    in_checkout = (
+        os.path.islink(raw_pack)
+        or os.path.isfile(os.path.join(repo_dir, "Cargo.toml"))
+        or os.path.isdir(os.path.join(repo_dir, "target"))
+        or os.path.isdir(os.path.join(repo_dir, "target-dev"))
+    )
+    if in_checkout:
+        for rel in (("target", "release", "rustyui-backend"), ("target-dev", "release", "rustyui-backend")):
+            candidate = os.path.join(repo_dir, *rel)
+            checked.append(candidate)
+            if _is_executable(candidate):
+                return candidate, checked
+
+    return None, checked
+
+
+def _answering(url, timeout=2.0):
+    """True if an HTTP server is already answering at url."""
+    req = urllib.request.Request(url.strip().rstrip("/") + "/progress")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read()
+        return True
+    except urllib.error.HTTPError:
+        return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def _lock_for(listen):
+    with _START_LOCKS_GUARD:
+        lock = _START_LOCKS.get(listen)
+        if lock is None:
+            lock = threading.Lock()
+            _START_LOCKS[listen] = lock
+        return lock
+
+
+def _non_loopback_error(url, reason=None):
+    why = f" ({reason})" if reason else ""
+    return (
+        f"rustyui-backend is not answering at {url}{why}. "
+        "Auto-start only applies to loopback URLs (127.0.0.1, localhost, or [::1]); "
+        "check that the remote backend is running or update the node's url."
+    )
+
+
+def _build_serve_cmd(binary, listen, models_dir=None, output_dir=None):
+    cmd = [
+        binary,
+        "serve",
+        "--listen", listen,
+        "--idle", str(IDLE_SECONDS),
+        "--exit-idle", str(EXIT_IDLE_SECONDS),
+    ]
+    if models_dir:
+        cmd.extend(["--models", str(models_dir)])
+    if output_dir:
+        cmd.extend(["--out", str(output_dir)])
+    return cmd
+
+
+def _read_tail(fh, limit=1000):
+    try:
+        fh.flush()
+        fh.seek(0)
+        text = fh.read().decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if len(text) > limit:
+        text = "..." + text[-limit:]
+    return text
+
+
+def _terminate_unready(proc):
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def ensure_running(
+    url,
+    models_dir=None,
+    output_dir=None,
+    timeout=START_TIMEOUT,
+    poll=0.1,
+    reason=None,
+    interrupted=lambda: False,
+):
+    """Makes sure rustyui-backend is answering at url; starts it if url is loopback and down.
+
+    Returns True if this call started a backend process, False if one was already answering.
+    Raises RustyError if url is not loopback, the binary is missing, or startup fails/times out.
+    """
+    if _answering(url):
+        return False
+
+    listen = loopback_listen(url)
+    if listen is None:
+        raise RustyError(_non_loopback_error(url, reason))
+
+    deadline = time.monotonic() + timeout
+    lock = _lock_for(listen)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RustyError(f"rustyui-backend did not answer at {url} within {timeout:g} s")
+        if lock.acquire(timeout=min(poll, remaining)):
+            break
+        if interrupted():
+            raise RustyError("interrupted while starting rustyui-backend")
+
+    try:
+        # Another queued call may have finished starting it while we waited on the lock.
+        if _answering(url, timeout=min(5.0, max(0.5, deadline - time.monotonic()))):
+            return False
+        if time.monotonic() >= deadline:
+            raise RustyError(f"rustyui-backend did not answer at {url} within {timeout:g} s")
+
+        binary, checked = find_backend()
+        if not binary:
+            places = ", ".join(checked)
+            raise RustyError(
+                f"rustyui-backend is not answering at {url} and the rustyui-backend binary was not found "
+                f"(checked: {places}). Build rustyui-backend and put it on PATH or in ~/.local/bin, "
+                "or set RUSTYUI_BACKEND."
+            )
+
+        cmd = _build_serve_cmd(binary, listen, models_dir=models_dir, output_dir=output_dir)
+        logging.info("[rustyui] starting backend: %s", " ".join(cmd))
+        err_file = tempfile.TemporaryFile()
+        try:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                    start_new_session=True,
+                )
+            except OSError as e:
+                raise RustyError(f"failed to start rustyui-backend ({binary}): {e}") from None
+
+            while True:
+                remaining = deadline - time.monotonic()
+                if _answering(url, timeout=min(2.0, max(0.2, remaining))):
+                    # Leave the started backend running (idle-exit handles GPU), and reap it when it exits.
+                    threading.Thread(target=proc.wait, daemon=True, name="rustyui-backend-reaper").start()
+                    return True
+                rc = proc.poll()
+                if rc is not None:
+                    # Another process may have bound the same loopback address right before ours.
+                    if _answering(url, timeout=1.0):
+                        return False
+                    detail = _read_tail(err_file)
+                    msg = f"rustyui-backend ({binary}) exited with status {rc} before answering at {url}"
+                    if detail:
+                        msg += f": {detail}"
+                    raise RustyError(msg)
+                if interrupted():
+                    _terminate_unready(proc)
+                    raise RustyError("interrupted while starting rustyui-backend")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    detail = _read_tail(err_file)
+                    _terminate_unready(proc)
+                    msg = f"rustyui-backend ({binary}) did not answer at {url} within {timeout:g} s"
+                    if detail:
+                        msg += f": {detail}"
+                    raise RustyError(msg)
+                time.sleep(min(poll, remaining))
+        finally:
+            err_file.close()
+    finally:
+        lock.release()
+
+
+def queue(url, graph, extra_pnginfo=None, models_dir=None, output_dir=None, interrupted=lambda: False):
     """Sends an API graph; returns its prompt id. The mark tells the backend this comes from
-    inside a ComfyUI job, so it does not wait for ComfyUI's queue (which holds that job)."""
+    inside a ComfyUI job, so it does not wait for ComfyUI's queue (which holds that job).
+
+    If nothing is answering at a loopback url, starts rustyui-backend on demand and retries."""
     extra = {"rustyui_from_comfyui": True}
     if extra_pnginfo:
         extra["extra_pnginfo"] = extra_pnginfo
     body = {"prompt": graph, "client_id": f"comfyui-rustyui-{uuid.uuid4().hex[:12]}", "extra_data": extra}
-    answer = _json(url, "/prompt", body)
+    try:
+        answer = _json(url, "/prompt", body)
+    except _Unreachable as e:
+        if e.timed_out:
+            raise
+        if loopback_listen(url) is None:
+            raise RustyError(_non_loopback_error(url, e.reason)) from None
+        ensure_running(url, models_dir=models_dir, output_dir=output_dir, reason=e.reason, interrupted=interrupted)
+        answer = _json(url, "/prompt", body)
     if answer.get("node_errors"):
         raise RustyError(_message(json.dumps(answer)) or "rustyui-backend refused the graph")
     pid = answer.get("prompt_id")

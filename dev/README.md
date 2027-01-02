@@ -62,9 +62,19 @@ dev/run.sh                   # a shell in the container
 
 - The repository is mounted at the same path as on the host, and builds go to `target-dev/`, so
   the host's own `target/` is left alone.
-- The container sees the GPU (set `RUSTYUI_DEV_GPU=0` on a CPU-only machine), the models folder
-  (read-only, via `RUSTYUI_MODELS`, `COMFYUI_DIR/models`, or `--models DIR`), and the output folder.
-  `run.sh` lists the mounts; adjust them or pass `RUSTYUI_DEV_MOUNTS` for symlink targets.
+- The container sees the GPU, the models folder (read-only, via `RUSTYUI_MODELS`,
+  `COMFYUI_DIR/models`, or `--models DIR`), and the output folder (creating external `--out`
+  directories or `.mp4` parents when invoking `rustyui-backend` so outputs persist past `--rm`).
+  `run.sh` lists the mounts; adjust them or pass `RUSTYUI_DEV_MOUNTS` for extra symlink targets.
+- On a CPU-only machine without an NVIDIA driver, set `RUSTYUI_DEV_GPU=0` to skip GPU passthrough;
+  unit tests also need the toolkit's `libcuda.so.1` stub (as CI does):
+  ```bash
+  RUSTYUI_DEV_GPU=0 dev/run.sh sh -euc '
+    mkdir -p /tmp/cuda-stub
+    ln -sf "$CUDA_ROOT/lib/stubs/libcuda.so" /tmp/cuda-stub/libcuda.so.1
+    LD_LIBRARY_PATH=/tmp/cuda-stub cargo test --release --locked -p rustyui-backend
+  '
+  ```
 - Cargo's registry and git checkouts are kept in named volumes, so dependencies download once.
 - The network is the host's. A backend started in the container listens on the host's loopback,
   so give it another port with `--listen 127.0.0.1:PORT` if one is already running there.

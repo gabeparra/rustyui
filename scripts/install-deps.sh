@@ -80,7 +80,40 @@ mkdir -p "$PREFIX"
 PREFIX=$(cd "$PREFIX" && pwd -P)
 
 TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGE_DIRS=()
+cleanup() {
+  rm -rf "$TMP_DIR"
+  for d in "${STAGE_DIRS[@]+"${STAGE_DIRS[@]}"}"; do
+    rm -rf "$d"
+  done
+}
+trap cleanup EXIT
+
+has_all_files() {
+  local root=$1
+  shift
+  local rel
+  for rel in "$@"; do
+    [ -f "$root/$rel" ] || return 1
+  done
+}
+
+swap_staged() {
+  local stage=$1
+  local dest=$2
+  local backup=""
+  if [ -e "$dest" ]; then
+    backup="${dest}.old.$$"
+    rm -rf "$backup"
+    mv "$dest" "$backup"
+  fi
+  if mv "$stage" "$dest"; then
+    [ -n "$backup" ] && rm -rf "$backup"
+  else
+    [ -n "$backup" ] && mv "$backup" "$dest"
+    return 1
+  fi
+}
 
 unpack_deb() {
   local deb=$1
@@ -114,8 +147,12 @@ unpack_deb() {
 
 install_mkl() {
   local dest="$PREFIX/intel-mkl-2024.2.0"
-  local check="$dest/opt/intel/oneapi/mkl/2024.2/lib/libmkl_core.a"
-  if [ "$FORCE" -eq 0 ] && [ -f "$check" ]; then
+  local required=(
+    "opt/intel/oneapi/mkl/2024.2/lib/libmkl_intel_lp64.a"
+    "opt/intel/oneapi/mkl/2024.2/lib/libmkl_sequential.a"
+    "opt/intel/oneapi/mkl/2024.2/lib/libmkl_core.a"
+  )
+  if [ "$FORCE" -eq 0 ] && has_all_files "$dest" "${required[@]}"; then
     echo "[ok] Intel MKL 2024.2.0 already present in $dest"
     return
   fi
@@ -143,19 +180,26 @@ c94cdf606963b0d2329ce9eebabf248cc1e4aaea55849a5477efd9eda0a68947  intel-oneapi-m
 f4e94cbbacd38d7e75067419d53a71cbb9de8fdac6fdd438977d2f6fc0e87e4b  intel-oneapi-common-licensing-2024.2-2024.2.0-589_all.deb
 EOF
   )
-  rm -rf "$dest"
-  mkdir -p "$dest"
+  local stage
+  stage=$(mktemp -d "$PREFIX/.staging-mkl.XXXXXXXX")
+  STAGE_DIRS+=("$stage")
   for f in "${files[@]}"; do
-    unpack_deb "$dir/$f" "$dest"
+    unpack_deb "$dir/$f" "$stage"
   done
-  test -f "$check"
+  has_all_files "$stage" "${required[@]}"
+  swap_staged "$stage" "$dest"
   echo "[ok] Intel MKL 2024.2.0 installed"
 }
 
 install_ippicv() {
   local dest="$PREFIX/ippicv-2026.0.0"
-  local check="$dest/ippicv_lnx/icv/lib/intel64/libippicv.a"
-  if [ "$FORCE" -eq 0 ] && [ -f "$check" ]; then
+  local required=(
+    "ippicv_lnx/icv/lib/intel64/libippicv.a"
+    "ippicv_lnx/icv/include/ipp.h"
+    "ippicv_lnx/iw/include/iw/iw.h"
+    "ippicv_lnx/iw/src/iw_own.cpp"
+  )
+  if [ "$FORCE" -eq 0 ] && has_all_files "$dest" "${required[@]}"; then
     echo "[ok] Intel IPP ICV 2026.0.0 already present in $dest"
     return
   fi
@@ -164,16 +208,22 @@ install_ippicv() {
   curl -fsSLo "$tgz" \
     "https://raw.githubusercontent.com/opencv/opencv_3rdparty/406d398c436d0465c8e53dd432d9ecd9301d5f4a/ippicv/ippicv_2026.0.0_lnx_intel64_20260327_general.tgz"
   echo "5198d6f76e61d5aa0fa5dde72cc22947af1a86efbf49d08b90d374699c811fd0  $tgz" | sha256sum -c
-  rm -rf "$dest"
-  mkdir -p "$dest"
-  tar -xzf "$tgz" -C "$dest"
-  test -f "$check"
+  local stage
+  stage=$(mktemp -d "$PREFIX/.staging-ippicv.XXXXXXXX")
+  STAGE_DIRS+=("$stage")
+  tar -xzf "$tgz" -C "$stage"
+  has_all_files "$stage" "${required[@]}"
+  swap_staged "$stage" "$dest"
   echo "[ok] Intel IPP ICV 2026.0.0 installed"
 }
 
 install_ffmpeg() {
   local dest="$PREFIX/ffmpeg-8.1.3-pyav"
-  if [ "$FORCE" -eq 0 ] && [ -d "$dest/lib" ]; then
+  local required=(
+    "lib/libavcodec.so.62"
+    "lib/libx264.so.165"
+  )
+  if [ "$FORCE" -eq 0 ] && has_all_files "$dest" "${required[@]}"; then
     echo "[ok] PyAV FFmpeg 8.1.3 already present in $dest"
     return
   fi
@@ -182,9 +232,12 @@ install_ffmpeg() {
   curl -fsSLo "$tgz" \
     "https://github.com/PyAV-Org/pyav-ffmpeg/releases/download/8.1.3-1/ffmpeg-manylinux-x86_64.tar.gz"
   echo "4d59bd414a731e2876c0b4cc88f5435385904727d47b0b7da5c5530048423099  $tgz" | sha256sum -c
-  rm -rf "$dest"
-  mkdir -p "$dest"
-  tar -xzf "$tgz" -C "$dest" lib
+  local stage
+  stage=$(mktemp -d "$PREFIX/.staging-ffmpeg.XXXXXXXX")
+  STAGE_DIRS+=("$stage")
+  tar -xzf "$tgz" -C "$stage" lib
+  has_all_files "$stage" "${required[@]}"
+  swap_staged "$stage" "$dest"
   echo "[ok] PyAV FFmpeg 8.1.3 installed (set RUSTYUI_FFMPEG_LIB=$dest/lib for exact LTX-2.3 encoding)"
 }
 

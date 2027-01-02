@@ -27,7 +27,11 @@ RUN echo 'Acquire::Retries "10"; Acquire::http::Timeout "60"; Acquire::https::Ti
  && rm -rf /var/lib/apt/lists/*
 
 # the build user, matching the host user's name and ids (for docker --user and podman --userns=keep-id)
-RUN userdel -r ubuntu 2>/dev/null || true \
+RUN if [ "$DEV_UID" = "0" ] || [ "$DEV_USER" = "root" ]; then \
+      echo "DEV_USER/DEV_UID must be a non-root user (for example DEV_USER=dev DEV_UID=1000)" >&2; \
+      exit 1; \
+    fi \
+ && userdel -r ubuntu 2>/dev/null || true \
  && if ! getent group "$DEV_GID" >/dev/null; then groupadd -g "$DEV_GID" "$DEV_USER"; fi \
  && existing_user=$(getent passwd "$DEV_UID" | cut -d: -f1 || true) \
  && if [ -n "$existing_user" ] && [ "$existing_user" != "$DEV_USER" ]; then userdel -r "$existing_user" 2>/dev/null || true; fi \

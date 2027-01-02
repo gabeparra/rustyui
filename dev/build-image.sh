@@ -8,6 +8,11 @@ set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 TAG=$("$DIR/tag.sh")
 
+if [ "$(id -u)" -eq 0 ]; then
+  echo "Do not run dev/build-image.sh as root; run it as your normal user so the image matches your host UID/GID." >&2
+  exit 1
+fi
+
 pick_engine() {
   if [ -n "${CONTAINER_ENGINE:-}" ]; then
     printf '%s\n' "$CONTAINER_ENGINE"

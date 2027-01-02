@@ -628,6 +628,69 @@ class AutoStartTest(unittest.TestCase):
         self.assertEqual(captured, {"url": "http://127.0.0.1:8190", "models_dir": models_dir, "output_dir": out_dir})
         self.assertEqual(res, {"ui": {"images": []}})
 
+    def test_dropped_http_response_does_not_retry_prompt(self):
+        """A dropped reply after TCP connect must not re-POST /prompt and trigger a duplicate render."""
+        seen = []
+
+        class DroppingHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"executing":null}')
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                seen.append(self.path)
+                # Accept the POST then drop the socket without replying
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), DroppingHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        with self.assertRaises(client.RustyError):
+            client.queue(url, {"1": {"class_type": "SaveImage"}}, None)
+        self.assertEqual(seen, ["/prompt"])
+
+    def test_portless_loopback_url_normalizes_to_8190_for_requests(self):
+        self.assertEqual(client.normalize_url("http://127.0.0.1"), "http://127.0.0.1:8190")
+        self.assertEqual(client.normalize_url("http://localhost/"), "http://localhost:8190")
+        self.assertEqual(client.normalize_url("http://[::1]"), "http://[::1]:8190")
+        self.assertEqual(client.normalize_url("http://127.0.0.1:9999/"), "http://127.0.0.1:9999")
+        self.assertEqual(client.normalize_url("http://192.168.1.10/"), "http://192.168.1.10")
+
+        seen_urls = []
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"prompt_id":"p-norm"}'
+
+        def fake_urlopen(req, timeout=30):
+            seen_urls.append(req.full_url)
+            return FakeResp()
+
+        with mock.patch.object(client.urllib.request, "urlopen", side_effect=fake_urlopen):
+            pid = client.queue("http://127.0.0.1", {}, None)
+            answering = client._answering("http://localhost/")
+
+        self.assertEqual(pid, "p-norm")
+        self.assertTrue(answering)
+        self.assertEqual(seen_urls, ["http://127.0.0.1:8190/prompt", "http://localhost:8190/progress"])
+
 
 if __name__ == "__main__":
     unittest.main()

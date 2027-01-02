@@ -52,10 +52,11 @@ three runs; "Cold" means from process start to finished file with models in the 
 | LTX-2.3 i2v bf16, 640x448, 153 frames, 8 steps | 32.2 s / **21.7 s** | 12.5 s / **11.5 s** | 8.98 s / 9.46 s |
 | LTX-2.3 i2v bf16 + LoRA (0.8) | 40.9 s / **33.9 s** | 16.7 s / **11.9 s** | 9.80 s / **9.47 s** |
 
-From a cold start rustyui finishes in 40 to 65 percent of ComfyUI's time. Warm SDXL runs take 88 to
-91 percent of ComfyUI's time. Anima's steps take the same time in both. LTX sampling without LoRAs
-is 3 to 5 percent behind because ComfyUI 0.39 replays each DiT block as a CUDA graph. See
-[Performance](#performance) for VRAM release times and the full breakdown.
+From a cold start rustyui finishes in 42 to 65 percent of ComfyUI's time on SDXL and Anima (and
+57 to 83 percent on LTX-2.3). Warm SDXL runs take 88 to 91 percent of ComfyUI's time. Anima's steps
+take the same time in both. LTX sampling without LoRAs is 3 to 5 percent behind because ComfyUI 0.39
+replays each DiT block as a CUDA graph. See [Performance](#performance) for VRAM release times and
+the full breakdown.
 
 ## Installing
 

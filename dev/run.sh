@@ -7,15 +7,16 @@
 #   dev/run.sh                      (a shell)
 # Uses Docker when available and reachable, otherwise Podman; set CONTAINER_ENGINE=docker|podman
 # to choose explicitly. Set RUSTYUI_DEV_GPU=0 to run without GPU passthrough (for example, to
-# build or run unit tests on a CPU-only machine).
+# build or run unit tests with the CUDA stub on a CPU-only machine).
 #
 # The repository is mounted where it is on the host and builds go to target-dev/, so the host's
 # own target/ stays as it is. A ComfyUI install (COMFYUI_DIR, default ~/ComfyUI) has its models
 # mounted read-only and its input and output folders writable; RUSTYUI_MODELS overrides the models
-# folder, and existing --models/--out directories passed in the command are also mounted.
-# RUSTYUI_DEV_MOUNTS adds more read-only folders (space-separated), for example where model
-# symlinks point. The network is the host's: a backend started here listens on the host's loopback
-# like an installed one, so give it another --listen port while another copy runs.
+# folder. When running rustyui-backend, --models and --out paths (including new external output
+# directories and .mp4 file parents) are mounted automatically, and --models=/--out= are normalized
+# to separate arguments. RUSTYUI_DEV_MOUNTS adds more read-only folders (space-separated), for
+# example where model symlinks point. The network is the host's: a backend started here listens on
+# the host's loopback like an installed one, so give it another --listen port while another copy runs.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "$0")" && pwd -L)
@@ -62,23 +63,57 @@ add_mount() {
   local dir=$1
   local mode=${2:-rw}
   [ -d "$dir" ] || return 0
-  local logical
+  local logical real
   logical=$(cd "$dir" && pwd -L)
-  # Skip anything already mounted or inside an already-mounted repo
-  if [ -n "${MOUNTED[$logical]+x}" ]; then
-    return 0
-  fi
-  if [ "$logical" = "$REPO" ] || [[ "$logical" == "$REPO/"* ]]; then
-    if [ -n "${MOUNTED[$REPO]+x}" ]; then
+  real=$(cd "$dir" && pwd -P)
+
+  # Only skip rw paths already covered by the mounted repo; keep explicit ro mounts
+  if [ "$mode" = "rw" ] && [ -n "${MOUNTED[$REPO]+x}" ]; then
+    if [ "$logical" = "$REPO" ] || [[ "$logical" == "$REPO/"* ]]; then
       return 0
     fi
   fi
-  MOUNTED[$logical]=1
-  if [ "$mode" = "ro" ]; then
-    MOUNT_ARGS+=(-v "$logical:$logical:ro")
-  else
-    MOUNT_ARGS+=(-v "$logical:$logical")
+
+  if [ -z "${MOUNTED[$logical]+x}" ]; then
+    MOUNTED[$logical]=1
+    if [ "$mode" = "ro" ]; then
+      MOUNT_ARGS+=(-v "$logical:$logical:ro")
+    else
+      MOUNT_ARGS+=(-v "$logical:$logical")
+    fi
   fi
+
+  # If the directory path traverses a symlink, also mount its resolved target so internal
+  # symlink references into the real tree resolve inside the container.
+  if [ "$real" != "$logical" ] && [ -z "${MOUNTED[$real]+x}" ]; then
+    if [ "$mode" = "rw" ] && [ -n "${MOUNTED[$REPO]+x}" ] && { [ "$real" = "$REPO" ] || [[ "$real" == "$REPO/"* ]]; }; then
+      return 0
+    fi
+    MOUNTED[$real]=1
+    if [ "$mode" = "ro" ]; then
+      MOUNT_ARGS+=(-v "$real:$real:ro")
+    else
+      MOUNT_ARGS+=(-v "$real:$real")
+    fi
+  fi
+}
+
+add_out_mount() {
+  local raw=$1
+  [ -n "$raw" ] || return 0
+  local target=$raw
+  case "$target" in
+    /*) ;;
+    *) target="$REPO/$target" ;;
+  esac
+  local dir_to_mount
+  if [ -f "$target" ] || [[ "$target" == *.mp4 ]]; then
+    dir_to_mount=$(dirname "$target")
+  else
+    dir_to_mount=$target
+  fi
+  mkdir -p "$dir_to_mount"
+  add_mount "$dir_to_mount" rw
 }
 
 add_mount "$REPO" rw
@@ -95,29 +130,50 @@ fi
 # RIFE's checkpoints live in their node's folder
 add_mount "$C/custom_nodes/ComfyUI-Frame-Interpolation/ckpts" ro
 
-# Also mount any existing host directories passed directly via --models or --out
+# For rustyui-backend invocations, auto-mount --models/--out (creating external output dirs or
+# .mp4 parents so outputs persist past --rm) and normalize --models=/--out= to separate arguments.
 ARGS=("$@")
-for ((i = 0; i < ${#ARGS[@]}; i++)); do
-  arg=${ARGS[$i]}
-  case "$arg" in
-    --models)
-      if ((i + 1 < ${#ARGS[@]})); then
-        add_mount "${ARGS[$((i + 1))]}" ro
-      fi
-      ;;
-    --models=*)
-      add_mount "${arg#--models=}" ro
-      ;;
-    --out)
-      if ((i + 1 < ${#ARGS[@]})); then
-        add_mount "${ARGS[$((i + 1))]}" rw
-      fi
-      ;;
-    --out=*)
-      add_mount "${arg#--out=}" rw
-      ;;
-  esac
-done
+CMD_ARGS=()
+if [[ "${ARGS[0]}" == *rustyui-backend ]]; then
+  for ((i = 0; i < ${#ARGS[@]}; i++)); do
+    arg=${ARGS[$i]}
+    case "$arg" in
+      --models)
+        CMD_ARGS+=("$arg")
+        if ((i + 1 < ${#ARGS[@]})); then
+          val=${ARGS[$((i + 1))]}
+          CMD_ARGS+=("$val")
+          add_mount "$val" ro
+          i=$((i + 1))
+        fi
+        ;;
+      --models=*)
+        val=${arg#--models=}
+        CMD_ARGS+=(--models "$val")
+        add_mount "$val" ro
+        ;;
+      --out)
+        CMD_ARGS+=("$arg")
+        if ((i + 1 < ${#ARGS[@]})); then
+          val=${ARGS[$((i + 1))]}
+          CMD_ARGS+=("$val")
+          add_out_mount "$val"
+          i=$((i + 1))
+        fi
+        ;;
+      --out=*)
+        val=${arg#--out=}
+        CMD_ARGS+=(--out "$val")
+        add_out_mount "$val"
+        ;;
+      *)
+        CMD_ARGS+=("$arg")
+        ;;
+    esac
+  done
+else
+  CMD_ARGS=("$@")
+fi
 
 RUN_ARGS=(run --rm -i)
 if [ -t 0 ]; then
@@ -149,4 +205,4 @@ RUN_ARGS+=(
   "$IMAGE"
 )
 
-exec "$ENGINE" "${RUN_ARGS[@]}" "$@"
+exec "$ENGINE" "${RUN_ARGS[@]}" "${CMD_ARGS[@]}"

@@ -33,10 +33,11 @@ class RustyError(Exception):
 class _Unreachable(RustyError):
     """Backend could not be reached at the transport level (not an HTTP status reply)."""
 
-    def __init__(self, message, reason, timed_out=False):
+    def __init__(self, message, reason, timed_out=False, refused=False):
         super().__init__(message)
         self.reason = reason
         self.timed_out = timed_out
+        self.refused = refused
 
 
 def _message(raw):
@@ -64,10 +65,19 @@ def _message(raw):
     return "\n".join(lines) or None
 
 
+def normalize_url(url):
+    """Normalize a backend base URL so portless loopback URLs use :8190 consistently."""
+    listen = loopback_listen(url)
+    if listen is not None:
+        return f"http://{listen}"
+    return (url or "").strip().rstrip("/")
+
+
 def _call(url, path, body=None, timeout=30):
+    base = normalize_url(url)
     data = None if body is None else json.dumps(body).encode()
     headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url.strip().rstrip("/") + path, data=data, headers=headers)
+    req = urllib.request.Request(base + path, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
@@ -77,10 +87,12 @@ def _call(url, path, body=None, timeout=30):
     except (urllib.error.URLError, OSError) as e:
         reason = getattr(e, "reason", e)
         timed_out = isinstance(e, TimeoutError) or isinstance(reason, TimeoutError)
+        refused = isinstance(e, ConnectionRefusedError) or isinstance(reason, ConnectionRefusedError)
         raise _Unreachable(
-            f"rustyui-backend is not answering at {url} ({reason})",
+            f"rustyui-backend is not answering at {base} ({reason})",
             reason=reason,
             timed_out=timed_out,
+            refused=refused,
         ) from None
 
 
@@ -192,7 +204,7 @@ def find_backend(env=None, home=None, pack_dir=None):
 
 def _answering(url, timeout=2.0):
     """True if an HTTP server is already answering at url."""
-    req = urllib.request.Request(url.strip().rstrip("/") + "/progress")
+    req = urllib.request.Request(normalize_url(url) + "/progress")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             r.read()
@@ -315,6 +327,7 @@ def ensure_running(
     Returns True if this call started a backend process, False if one was already answering.
     Raises RustyError if url is not loopback, the binary is missing, or startup fails/times out.
     """
+    url = normalize_url(url)
     if _answering(url):
         return False
 
@@ -408,6 +421,7 @@ def queue(url, graph, extra_pnginfo=None, models_dir=None, output_dir=None, inte
     inside a ComfyUI job, so it does not wait for ComfyUI's queue (which holds that job).
 
     If nothing is answering at a loopback url, starts rustyui-backend on demand and retries."""
+    url = normalize_url(url)
     extra = {"rustyui_from_comfyui": True}
     if extra_pnginfo:
         extra["extra_pnginfo"] = extra_pnginfo
@@ -415,7 +429,7 @@ def queue(url, graph, extra_pnginfo=None, models_dir=None, output_dir=None, inte
     try:
         answer = _json(url, "/prompt", body)
     except _Unreachable as e:
-        if e.timed_out:
+        if not e.refused:
             raise
         if loopback_listen(url) is None:
             raise RustyError(_non_loopback_error(url, e.reason)) from None

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -100,7 +101,7 @@ def loopback_listen(url):
     if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         return None
     if port is None:
-        port = 80
+        port = 8190
     elif not (1 <= port <= 65535):
         return None
     host = parsed.hostname
@@ -202,6 +203,45 @@ def _answering(url, timeout=2.0):
         return False
 
 
+def _listen_host_port(listen):
+    """Split a --listen value into host and port."""
+    if listen.startswith("["):
+        host, _, rest = listen[1:].partition("]")
+        return host, int(rest[1:])
+    host, port = listen.rsplit(":", 1)
+    return host, int(port)
+
+
+def _tcp_open(url, timeout=0.5):
+    """True if something is already accepting TCP connections at this loopback URL.
+
+    systemd socket activation holds 127.0.0.1:8190 before the backend is up, so a refused
+    HTTP probe is not enough to decide that nothing is there."""
+    listen = loopback_listen(url)
+    if listen is None:
+        return False
+    host, port = _listen_host_port(listen)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _wait_until_answering(url, deadline, poll, interrupted, timeout):
+    """Wait until url answers HTTP, or raise. Used when the port is already held."""
+    while True:
+        remaining = deadline - time.monotonic()
+        if _answering(url, timeout=min(2.0, max(0.2, remaining))):
+            return
+        if interrupted():
+            raise RustyError("interrupted while starting rustyui-backend")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RustyError(f"rustyui-backend did not answer at {url} within {timeout:g} s")
+        time.sleep(min(poll, remaining))
+
+
 def _lock_for(listen):
     with _START_LOCKS_GUARD:
         lock = _START_LOCKS.get(listen)
@@ -299,6 +339,10 @@ def ensure_running(
             return False
         if time.monotonic() >= deadline:
             raise RustyError(f"rustyui-backend did not answer at {url} within {timeout:g} s")
+        # systemd (or a backend that is still coming up) may already hold the port.
+        if _tcp_open(url):
+            _wait_until_answering(url, deadline, poll, interrupted, timeout)
+            return False
 
         binary, checked = find_backend()
         if not binary:
@@ -332,8 +376,9 @@ def ensure_running(
                     return True
                 rc = proc.poll()
                 if rc is not None:
-                    # Another process may have bound the same loopback address right before ours.
-                    if _answering(url, timeout=1.0):
+                    # Another process, or systemd, may have taken the port while ours was starting.
+                    if _answering(url, timeout=1.0) or _tcp_open(url):
+                        _wait_until_answering(url, deadline, poll, interrupted, timeout)
                         return False
                     detail = _read_tail(err_file)
                     msg = f"rustyui-backend ({binary}) exited with status {rc} before answering at {url}"

@@ -384,7 +384,7 @@ class AutoStartTest(unittest.TestCase):
         self.assertEqual(client.loopback_listen("http://LOCALHOST:9001"), "localhost:9001")
         self.assertEqual(client.loopback_listen("http://[::1]:8190"), "[::1]:8190")
         self.assertEqual(client.loopback_listen("http://127.0.1.1:8190"), "127.0.1.1:8190")
-        self.assertEqual(client.loopback_listen("http://127.0.0.1"), "127.0.0.1:80")
+        self.assertEqual(client.loopback_listen("http://127.0.0.1"), "127.0.0.1:8190")
         for bad in (
             "http://192.168.1.5:8190",
             "http://0.0.0.0:8190",
@@ -397,6 +397,46 @@ class AutoStartTest(unittest.TestCase):
             "not-a-url",
         ):
             self.assertIsNone(client.loopback_listen(bad), msg=bad)
+
+    def test_waits_when_the_port_is_held_before_http_answers(self):
+        # systemd socket activation accepts TCP before the backend answers HTTP.
+        held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        held.bind(("127.0.0.1", 0))
+        held.listen(8)
+        held.settimeout(0.05)
+        port = held.getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        stop_hold = threading.Event()
+
+        def hold():
+            while not stop_hold.is_set():
+                try:
+                    conn, _ = held.accept()
+                    conn.close()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+
+        def serve_later():
+            time.sleep(0.35)
+            stop_hold.set()
+            holder.join(timeout=1)
+            held.close()
+            srv = ThreadingHTTPServer(("127.0.0.1", port), Fake)
+            srv.state = {"posts": [], "views": [], "polls": 0, "after": 0, "refuse": False, "entry": done([])}
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        threading.Thread(target=serve_later, daemon=True).start()
+        with mock.patch.object(client.subprocess, "Popen") as popen:
+            self.assertFalse(client.ensure_running(url, timeout=5, poll=0.05))
+        popen.assert_not_called()
 
     def test_does_not_start_when_url_already_answers(self):
         srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)

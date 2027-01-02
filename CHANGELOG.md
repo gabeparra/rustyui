@@ -27,7 +27,8 @@ All notable changes to rustyui are listed here. The format follows
   ESRGAN paths. See the [validation guide](docs/sdxl-validation.md) for checks and
   fallbacks. The approximate `--half-final` upscale is a separate opt-in.
 - `comfyui-rustyui/`, a ComfyUI node pack: a **Run on rustyui** node sends the workflow to
-  rustyui-backend and shows the result in ComfyUI.
+  rustyui-backend and shows the result in ComfyUI. On a loopback URL the pack starts
+  `rustyui-backend` itself when nothing is answering, using ComfyUI's models and output folders.
 - The README's install paths, including ComfyUI's official editor (`comfyui-frontend-package`)
   served by the backend with `--frontend`.
 - Nodes: `PreviewImage`, `ImageInvert`, `ImageBatch`, `EmptyImage`, `ImageCrop`,

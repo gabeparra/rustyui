@@ -21,6 +21,7 @@ set -euo pipefail
 
 DIR=$(cd "$(dirname "$0")" && pwd -L)
 REPO=$(cd "$DIR/.." && pwd -L)
+REPO_REAL=$(cd "$DIR/.." && pwd -P)
 IMAGE=${RUSTYUI_DEV_IMAGE:-localhost/rustyui-dev:$("$DIR/tag.sh")}
 H=$HOME
 CHOME="/home/$(id -un)"
@@ -59,6 +60,14 @@ mkdir -p "$H/.cache/rustyui"
 declare -A MOUNTED=()
 MOUNT_ARGS=()
 
+resolve_repo_path() {
+  local raw=$1
+  case "$raw" in
+    /*) printf '%s\n' "$raw" ;;
+    *)  printf '%s\n' "$REPO/$raw" ;;
+  esac
+}
+
 add_mount() {
   local dir=$1
   local mode=${2:-rw}
@@ -67,14 +76,16 @@ add_mount() {
   logical=$(cd "$dir" && pwd -L)
   real=$(cd "$dir" && pwd -P)
 
-  # Only skip rw paths already covered by the mounted repo; keep explicit ro mounts
+  # Skip mounting the logical path only when mode is rw and the mounted repo already covers it.
+  # Do not return early: a symlink inside the repo may resolve to a physical target outside it.
+  local skip_logical=0
   if [ "$mode" = "rw" ] && [ -n "${MOUNTED[$REPO]+x}" ]; then
     if [ "$logical" = "$REPO" ] || [[ "$logical" == "$REPO/"* ]]; then
-      return 0
+      skip_logical=1
     fi
   fi
 
-  if [ -z "${MOUNTED[$logical]+x}" ]; then
+  if [ "$skip_logical" -eq 0 ] && [ -z "${MOUNTED[$logical]+x}" ]; then
     MOUNTED[$logical]=1
     if [ "$mode" = "ro" ]; then
       MOUNT_ARGS+=(-v "$logical:$logical:ro")
@@ -83,11 +94,13 @@ add_mount() {
     fi
   fi
 
-  # If the directory path traverses a symlink, also mount its resolved target so internal
-  # symlink references into the real tree resolve inside the container.
+  # If the directory path traverses a symlink, also mount its resolved target unless it is a rw
+  # path physically inside the mounted repository.
   if [ "$real" != "$logical" ] && [ -z "${MOUNTED[$real]+x}" ]; then
-    if [ "$mode" = "rw" ] && [ -n "${MOUNTED[$REPO]+x}" ] && { [ "$real" = "$REPO" ] || [[ "$real" == "$REPO/"* ]]; }; then
-      return 0
+    if [ "$mode" = "rw" ] && [ -n "${MOUNTED[$REPO]+x}" ]; then
+      if [ "$real" = "$REPO_REAL" ] || [[ "$real" == "$REPO_REAL/"* ]]; then
+        return 0
+      fi
     fi
     MOUNTED[$real]=1
     if [ "$mode" = "ro" ]; then
@@ -101,11 +114,8 @@ add_mount() {
 add_out_mount() {
   local raw=$1
   [ -n "$raw" ] || return 0
-  local target=$raw
-  case "$target" in
-    /*) ;;
-    *) target="$REPO/$target" ;;
-  esac
+  local target
+  target=$(resolve_repo_path "$raw")
   local dir_to_mount
   if [ -f "$target" ] || [[ "$target" == *.mp4 ]]; then
     dir_to_mount=$(dirname "$target")
@@ -143,14 +153,14 @@ if [[ "${ARGS[0]}" == *rustyui-backend ]]; then
         if ((i + 1 < ${#ARGS[@]})); then
           val=${ARGS[$((i + 1))]}
           CMD_ARGS+=("$val")
-          add_mount "$val" ro
+          add_mount "$(resolve_repo_path "$val")" ro
           i=$((i + 1))
         fi
         ;;
       --models=*)
         val=${arg#--models=}
         CMD_ARGS+=(--models "$val")
-        add_mount "$val" ro
+        add_mount "$(resolve_repo_path "$val")" ro
         ;;
       --out)
         CMD_ARGS+=("$arg")

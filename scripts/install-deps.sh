@@ -81,7 +81,12 @@ PREFIX=$(cd "$PREFIX" && pwd -P)
 
 TMP_DIR=$(mktemp -d)
 STAGE_DIRS=()
+ACTIVE_BACKUP=""
+ACTIVE_DEST=""
 cleanup() {
+  if [ -n "$ACTIVE_BACKUP" ] && [ -e "$ACTIVE_BACKUP" ] && [ ! -e "$ACTIVE_DEST" ]; then
+    mv "$ACTIVE_BACKUP" "$ACTIVE_DEST" || true
+  fi
   rm -rf "$TMP_DIR"
   for d in "${STAGE_DIRS[@]+"${STAGE_DIRS[@]}"}"; do
     rm -rf "$d"
@@ -105,12 +110,22 @@ swap_staged() {
   if [ -e "$dest" ]; then
     backup="${dest}.old.$$"
     rm -rf "$backup"
+    ACTIVE_DEST="$dest"
+    ACTIVE_BACKUP="$backup"
     mv "$dest" "$backup"
   fi
   if mv "$stage" "$dest"; then
-    [ -n "$backup" ] && rm -rf "$backup"
+    ACTIVE_DEST=""
+    ACTIVE_BACKUP=""
+    if [ -n "$backup" ]; then
+      rm -rf "$backup"
+    fi
   else
-    [ -n "$backup" ] && mv "$backup" "$dest"
+    if [ -n "$backup" ] && [ -e "$backup" ] && [ ! -e "$dest" ]; then
+      mv "$backup" "$dest" || true
+    fi
+    ACTIVE_DEST=""
+    ACTIVE_BACKUP=""
     return 1
   fi
 }
@@ -191,15 +206,28 @@ EOF
   echo "[ok] Intel MKL 2024.2.0 installed"
 }
 
+has_ippicv() {
+  local root=$1
+  has_all_files "$root" \
+    "ippicv_lnx/icv/lib/intel64/libippicv.a" \
+    "ippicv_lnx/icv/include/ippicv.h" \
+    "ippicv_lnx/icv/include/ippicv_defs.h" \
+    "ippicv_lnx/icv/include/ippversion.h" \
+    "ippicv_lnx/iw/include/iw/iw.h" \
+    "ippicv_lnx/iw/include/iw/iw_image_transform.h" \
+    "ippicv_lnx/iw/src/iw_core.c" \
+    "ippicv_lnx/iw/src/iw_image.c" \
+    "ippicv_lnx/iw/src/iw_image_transform_resize.c" \
+    "ippicv_lnx/iw/src/iw_own.cpp" \
+    || return 1
+  local c_count
+  c_count=$(find "$root/ippicv_lnx/iw/src" -maxdepth 1 -name '*.c' | wc -l)
+  [ "$c_count" -ge 30 ]
+}
+
 install_ippicv() {
   local dest="$PREFIX/ippicv-2026.0.0"
-  local required=(
-    "ippicv_lnx/icv/lib/intel64/libippicv.a"
-    "ippicv_lnx/icv/include/ipp.h"
-    "ippicv_lnx/iw/include/iw/iw.h"
-    "ippicv_lnx/iw/src/iw_own.cpp"
-  )
-  if [ "$FORCE" -eq 0 ] && has_all_files "$dest" "${required[@]}"; then
+  if [ "$FORCE" -eq 0 ] && has_ippicv "$dest"; then
     echo "[ok] Intel IPP ICV 2026.0.0 already present in $dest"
     return
   fi
@@ -212,7 +240,7 @@ install_ippicv() {
   stage=$(mktemp -d "$PREFIX/.staging-ippicv.XXXXXXXX")
   STAGE_DIRS+=("$stage")
   tar -xzf "$tgz" -C "$stage"
-  has_all_files "$stage" "${required[@]}"
+  has_ippicv "$stage"
   swap_staged "$stage" "$dest"
   echo "[ok] Intel IPP ICV 2026.0.0 installed"
 }

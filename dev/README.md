@@ -16,6 +16,7 @@ the versions the exactness checks against ComfyUI were made with.
 | FFmpeg libraries | 8.1.3, PyAV's build | what ComfyUI encodes video with (`third_party/ffmpeg-pyav`) |
 | Rust | 1.99.0 | `rust-toolchain.toml` pins the same for builds outside the container |
 | Node | 22.23.1 | the editor's tests |
+| Bun | 1.4.2 | builds and tests the editor (`frontend/`), matching CI |
 
 `cuda-12.9.lock` is conda's explicit list (the URL and md5 of each package). A changed pin is a new
 image: `tag.sh` names the image by a hash of `Containerfile` and the lock, and `run.sh` runs the one
@@ -27,13 +28,22 @@ built in it, unless Intel's terms allow it (see the root README's License sectio
 
 ## Once
 
-The scripts use rootless podman. A Docker with NVIDIA's container runtime can build and run the
-same `Containerfile`.
+`dev/build-image.sh` and `dev/run.sh` use **Docker** when available and reachable, and fall back to
+rootless **Podman** otherwise. Set `CONTAINER_ENGINE=docker` or `CONTAINER_ENGINE=podman` to choose
+explicitly.
+
+With Docker (Linux with the NVIDIA driver and NVIDIA Container Toolkit):
+
+```bash
+dev/build-image.sh           # about 4 GB of downloads the first time
+```
+
+With rootless Podman:
 
 ```bash
 sudo apt install podman      # or your distribution's package; the one step that needs root
 dev/setup-gpu.sh             # describe the GPU to rootless podman (a CDI spec); again after a driver update
-dev/build-image.sh           # about 4 GB of downloads the first time
+CONTAINER_ENGINE=podman dev/build-image.sh
 ```
 
 `setup-gpu.sh` unpacks NVIDIA's `nvidia-ctk` into the user's home (nothing is installed system-wide),
@@ -43,6 +53,7 @@ writes a CDI spec for the GPU and driver, tells podman where to find it, and end
 ## Every day
 
 ```bash
+dev/run.sh sh -c 'cd frontend && bun install --frozen-lockfile && bun run build'
 dev/run.sh cargo build --release
 dev/run.sh cargo test --release -p rustyui-backend
 dev/run.sh target-dev/release/rustyui-backend run examples/sdxl_txt2img_api.json --out output/
@@ -51,8 +62,9 @@ dev/run.sh                   # a shell in the container
 
 - The repository is mounted at the same path as on the host, and builds go to `target-dev/`, so
   the host's own `target/` is left alone.
-- The container also sees the GPU, the models folder (read-only) and the output folder.
-  `run.sh` lists the mounts; adjust them to where your models and outputs live.
+- The container sees the GPU (set `RUSTYUI_DEV_GPU=0` on a CPU-only machine), the models folder
+  (read-only, via `RUSTYUI_MODELS`, `COMFYUI_DIR/models`, or `--models DIR`), and the output folder.
+  `run.sh` lists the mounts; adjust them or pass `RUSTYUI_DEV_MOUNTS` for symlink targets.
 - Cargo's registry and git checkouts are kept in named volumes, so dependencies download once.
 - The network is the host's. A backend started in the container listens on the host's loopback,
   so give it another port with `--listen 127.0.0.1:PORT` if one is already running there.

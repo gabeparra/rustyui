@@ -26,8 +26,9 @@ are all welcome.
 
 ## Development setup
 
-See the README for requirements. The pinned container in `dev/` (see `dev/README.md`) is the
-simplest way to get every native dependency at the right version. Then:
+See the README for requirements. The pinned container in `dev/` (see `dev/README.md`, Docker or
+Podman) includes every native dependency plus Bun and Rust at the exact CI versions. For a host
+build, run `./scripts/install-deps.sh` first to fetch Intel MKL and IPP ICV. Then:
 
 ```bash
 (cd frontend && bun install --frozen-lockfile && bun run build)

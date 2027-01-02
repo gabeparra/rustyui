@@ -23,61 +23,146 @@ rustyui is an independent project, not affiliated with or endorsed by Comfy-Org 
 ## Ways to use it
 
 The engine is **`rustyui-backend`** (`backend/`): one binary that loads the models, runs ComfyUI
-API graphs and answers ComfyUI's HTTP API on `http://127.0.0.1:8190`. You build it once (see
-[Quick start](#quick-start)), then drive it whichever way suits you:
+API graphs and answers ComfyUI's HTTP API on `http://127.0.0.1:8190`. Build it once (see
+[Installing](#installing)), then drive it whichever way suits you:
 
-| | What you get | Add to the engine |
+| | What you get | Setup |
 |---|---|---|
-| **Inside ComfyUI** | Keep ComfyUI, its editor and your workflows. One node, **Run on rustyui**, sends the workflow to the engine and shows the result in ComfyUI | the node pack in [`comfyui-rustyui/`](comfyui-rustyui/README.md): [Inside ComfyUI](#inside-comfyui) |
+| **Inside ComfyUI** | Keep ComfyUI, its editor, models and workflows untouched. Add one node, **Run on rustyui**, and queue. The node auto-starts `rustyui-backend` on demand and unloads after idle; turn it off to render in ComfyUI again | symlink [`comfyui-rustyui/`](comfyui-rustyui/README.md): [Inside ComfyUI](#inside-comfyui) |
+| **rustyui's own editor** | A Forge-style form at `/` and a node graph at `/#graph` (`frontend/`), compiled into the binary | built in: [The editor](#the-editor) |
 | **ComfyUI's editor, no ComfyUI** | ComfyUI's official editor served by the engine, without installing ComfyUI | one pip package: [ComfyUI's editor without ComfyUI](#comfyuis-editor-without-comfyui) |
-| **rustyui's own editor** | A Forge-style form at `/` and a node graph at `/#graph` (`frontend/`), built into the binary | nothing: [The editor](#the-editor) |
-| **Scripts and API clients** | Anything that speaks ComfyUI's API: `curl`, Python scripts, other front ends | nothing: [API](#api) |
+| **Scripts and API clients** | Anything that speaks ComfyUI's API: `curl`, Python scripts, other front ends | built in: [API](#api) |
 
 The repository holds no copy of ComfyUI or of its editor.
 
+## Benchmarks
+
+Measured on 2026-12-03 on an RTX 4090 (24 GB), rustyui at commit `40082ba` against ComfyUI 0.39.0
+(torch 2.11.0+cu130, default flags) via [`dev/check.py`](dev/check.py). Same graph, seed and files
+in both, and every output verified identical (every pixel, video frame and sound sample). Median of
+three runs; "Cold" means from process start to finished file with models in the page cache.
+
+| Workflow (RTX 4090) | Cold (ComfyUI / rustyui) | Warm, new seed | Sampling steps |
+|---|---:|---:|---:|
+| SDXL [`lighthouse.png`](docs/examples/lighthouse.png), 1216x832, 30 steps | 9.8 s / **4.1 s** | 3.27 s / **2.88 s** | 2.89 s / **2.69 s** |
+| SDXL two LoRAs, 1024x1792, 30 steps | 13.2 s / **6.6 s** | 5.81 s / **5.17 s** | 5.17 s / **4.84 s** |
+| SDXL [`lighthouse-hires.json`](docs/examples/lighthouse-hires.json), to 1824x1248 | 16.4 s / **10.7 s** | 9.30 s / **8.50 s** | 6.11 s / **5.72 s** |
+| Anima, 1024x1024, 30 steps (`anima-base-v1.0`) | 13.5 s / **8.0 s** | 6.62 s / 6.69 s | 6.36 s / 6.39 s |
+| LTX-2.3 i2v fp8, 640x448, 153 frames, 8 steps | 27.6 s / **15.6 s** | 10.1 s / **9.1 s** | 6.91 s / 7.14 s |
+| LTX-2.3 i2v bf16, 640x448, 153 frames, 8 steps | 32.2 s / **21.7 s** | 12.5 s / **11.5 s** | 8.98 s / 9.46 s |
+| LTX-2.3 i2v bf16 + LoRA (0.8) | 40.9 s / **33.9 s** | 16.7 s / **11.9 s** | 9.80 s / **9.47 s** |
+
+From a cold start rustyui finishes in 40 to 65 percent of ComfyUI's time. Warm SDXL runs take 88 to
+91 percent of ComfyUI's time. Anima's steps take the same time in both. LTX sampling without LoRAs
+is 3 to 5 percent behind because ComfyUI 0.39 replays each DiT block as a CUDA graph. See
+[Performance](#performance) for VRAM release times and the full breakdown.
+
+## Installing
+
+Linux on x86-64 and an NVIDIA GPU of compute capability 8.9 (RTX 40 series). There are no prebuilt
+release binaries or published container images: Intel MKL and IPP ICV are linked statically under
+Intel's own licences, so you build locally. See [Build details](#build-details) for individual
+versions and build variables.
+
+### Docker (recommended)
+
+Needs Docker, the NVIDIA driver and the NVIDIA Container Toolkit. The pinned image in
+[`dev/`](dev/README.md) bundles CUDA 12.9, cuDNN 9.19, Intel MKL 2024.2.0, IPP ICV 2026.0.0, PyAV
+FFmpeg 8.1.3, Rust 1.99.0, Node 22 and Bun 1.4.2, built locally on your machine (do not publish the
+image).
+
+```bash
+git clone https://github.com/gabeparra/rustyui.git && cd rustyui
+dev/build-image.sh              # uses docker (or podman) automatically
+dev/run.sh sh -c 'cd frontend && bun install --frozen-lockfile && bun run build'
+dev/run.sh cargo build --release
+dev/run.sh target-dev/release/rustyui-backend serve \
+  --models "$HOME/ComfyUI/models" --out ./output
+```
+
+Open **http://127.0.0.1:8190** for the form, or **http://127.0.0.1:8190/#graph** for the node
+graph. The first Rust build compiles the FlashAttention kernels (about 15 minutes); later rebuilds
+take seconds. On a card with less memory, pass `--no-video` to leave video nodes out.
+
+### Podman (rootless)
+
+Same pinned image, rootless. Run `dev/setup-gpu.sh` once to generate the NVIDIA CDI spec for
+rootless Podman, then run the exact same commands above with `CONTAINER_ENGINE=podman` (or without
+setting it when only Podman is installed):
+
+```bash
+dev/setup-gpu.sh
+CONTAINER_ENGINE=podman dev/build-image.sh
+CONTAINER_ENGINE=podman dev/run.sh sh -c 'cd frontend && bun install --frozen-lockfile && bun run build'
+CONTAINER_ENGINE=podman dev/run.sh cargo build --release
+CONTAINER_ENGINE=podman dev/run.sh target-dev/release/rustyui-backend serve \
+  --models "$HOME/ComfyUI/models" --out ./output
+```
+
+### Host build
+
+Requires CUDA 12.9, cuDNN 9.19, Rust 1.99.0 (pinned by `rust-toolchain.toml`), `cmake`,
+[bun](https://bun.sh) and Node.js 22 or newer on the host. [`scripts/install-deps.sh`](scripts/install-deps.sh)
+downloads and SHA-256-verifies Intel MKL 2024.2.0 and IPP ICV 2026.0.0 into `~/.local`, where the
+build looks first (pass `--with-ffmpeg` to also fetch PyAV's FFmpeg 8.1.3 libraries for video):
+
+```bash
+git clone https://github.com/gabeparra/rustyui.git && cd rustyui
+./scripts/install-deps.sh
+(cd frontend && bun install --frozen-lockfile && bun run build)
+cargo build --release
+./target/release/rustyui-backend serve --models /path/to/ComfyUI/models --out ./output
+```
+
+### Inside ComfyUI
+
+Keep an existing ComfyUI install, its workflows, models and output folder untouched. The node pack
+in [`comfyui-rustyui/`](comfyui-rustyui/README.md) adds one node, **Run on rustyui**. Link it into
+`custom_nodes/` and restart ComfyUI:
+
+```bash
+ln -s ~/rustyui/comfyui-rustyui /path/to/ComfyUI/custom_nodes/comfyui-rustyui
+```
+
+Add **Run on rustyui** to a workflow and queue as usual. You do not need to start `rustyui-backend`
+by hand: on a loopback URL, the node pack unloads ComfyUI's models, starts a host-built
+`rustyui-backend` with ComfyUI's own `models/` and `output/` folders, renders, and shows the
+pictures or video on that node and in ComfyUI's queue. The started backend unloads after 90 s idle
+and exits after 120 s idle. Turn the node off to render in ComfyUI again.
+
+Auto-start looks for `rustyui-backend` in `RUSTYUI_BACKEND`, `PATH`, `~/.local/bin/rustyui-backend`,
+or a symlinked checkout's `target/release/` or `target-dev/release/`. If you already run the
+backend inside Docker/Podman (`dev/run.sh ... serve`) or under systemd
+([Running as a service](#running-as-a-service)), the node detects it on `127.0.0.1:8190` and uses
+it without starting a second copy. The whole workflow runs in rustyui, so every node in it must be
+one rustyui supports ([Supported nodes](#supported-nodes)); any other node is refused with its name.
+See [`comfyui-rustyui/README.md`](comfyui-rustyui/README.md) for details.
+
+## First picture
+
+Put any SDXL checkpoint (for example Juggernaut XL v9) in `models/checkpoints/`, open
+**http://127.0.0.1:8190**, pick the checkpoint and click **Queue**. Or open
+**http://127.0.0.1:8190/#graph** and drop [`docs/examples/lighthouse.png`](docs/examples/lighthouse.png)
+onto the canvas: every PNG carries its full ComfyUI graph. On an RTX 4090 (1216x832,
+`dpmpp_2m karras`, 30 steps), rustyui and ComfyUI 0.39.0 wrote the exact same 1,011,712 pixels.
+API graphs for text to image, LoRA and hires-fix live in [`examples/`](examples).
+
 ## Status
 
-rustyui is a work in progress. It is developed and tested on Linux with NVIDIA GPUs (compute
-capability 8.9, mostly an RTX 4090 and an RTX 4070 Ti SUPER); other setups are untested.
+rustyui is a work in progress, developed and tested on Linux with NVIDIA GPUs (compute capability
+8.9, mostly an RTX 4090 and an RTX 4070 Ti SUPER); other setups are untested.
 
-- **Works today:** SDXL (text to image, img2img, inpainting, the hires fix, LoRAs, embeddings,
-  ControlNet and the other nodes listed under [Supported nodes](#supported-nodes)), Anima text to
-  image, ComfyUI's API, the editor, and the LTX-2.3 workflows described under
-  [How it matches ComfyUI](#how-it-matches-comfyui), checked against ComfyUI as described there.
+- **Works today:** SDXL end to end (text to image, img2img, inpainting, the hires fix, LoRAs,
+  embeddings, regional prompts, ControlNet, DetailerForEach, SAM 3 and the other nodes listed under
+  [Supported nodes](#supported-nodes)), Anima text to image and hires, ComfyUI's HTTP API and
+  websocket, the built-in editor, the ComfyUI drop-in node with auto-start, and the LTX-2.3
+  workflows described under [How it matches ComfyUI](#how-it-matches-comfyui).
 - **Partial:** LTX-2.3 (`t2v` from the command line is silent; the published fp8 DiT with LoRAs
   runs but does not match ComfyUI, without them it does) and Anima (no LoRAs on the text encoder,
   no picture encoded by the VAE, so no img2img or inpainting yet).
 - **Not there yet:** other model families (SD 1.5, SD3, Flux and so on), any node not listed, and
   anything that is not Linux and NVIDIA. See [Limitations and roadmap](#limitations-and-roadmap).
-- There are no release binaries; it is built from source. Expect rough edges and changes.
-
-## Quick start
-
-The short version; [Installing](#installing) has the details and the build variables.
-
-1. **Requirements.** Linux x86-64, an NVIDIA GPU of compute capability 8.9, the CUDA 12.9 toolkit,
-   cuDNN 9.19, Intel MKL and IPP ICV (downloaded by you), Rust 1.99.0 (pinned by
-   `rust-toolchain.toml`) and cmake, plus bun and Node.js 22 or newer for the editor. The pinned
-   container in [`dev/`](dev/README.md) provides all of them except bun.
-2. **Build.**
-   ```bash
-   git clone https://github.com/gabeparra/rustyui.git && cd rustyui
-   (cd frontend && bun install --frozen-lockfile && bun run build)
-   cargo build --release
-   ```
-3. **Models.** Put your model files in a folder laid out like ComfyUI's `models/` (`checkpoints/`,
-   `loras/`, `vae/` and so on; see [Supported models](#supported-models)), or point rustyui at an
-   existing ComfyUI `models/` folder.
-4. **Run.**
-   ```bash
-   ./target/release/rustyui-backend serve --models /path/to/ComfyUI/models --out /path/to/output
-   ```
-5. **Open** http://127.0.0.1:8190 for the form, or http://127.0.0.1:8190/#graph for the node
-   graph. To render from ComfyUI instead, add the node pack:
-   [Inside ComfyUI](#inside-comfyui).
-
-On a card with less memory, `--no-video` leaves the video nodes out; the image models stay in VRAM
-only while there is room for what runs next.
+- Source-only; expect rough edges and changes.
 
 ## Features
 
@@ -299,9 +384,11 @@ too. Not yet: LoRAs on the text encoder, `VAEEncode` with the Wan VAE (img2img, 
 | `ImageResizeKJv2`, `INTConstant`, `PathchSageAttentionKJ`, `PlaySoundKJ` (KJNodes) | `ImageResizeKJv2`: stretch, resize, crop, total_pixels. `PathchSageAttentionKJ` is accepted and disabled; `PlaySoundKJ` plays nothing yet |
 | `RIFE VFI` (ComfyUI-Frame-Interpolation) | rife47 and rife49, float32, batch_size 1; checkpoints in `custom_nodes/ComfyUI-Frame-Interpolation/ckpts/rife/` beside the models folder |
 
-## Installing
+## Build details
 
-rustyui is built from source.
+rustyui is built from source. See [Installing](#installing) above for the Docker, Podman and host
+commands; this section lists each dependency, its build variable and optional precompiled kernel
+features.
 
 ### Requirements
 
@@ -313,28 +400,30 @@ rustyui is built from source.
   with `lib/` and `include/`), named by `CUDNN_ROOT`. A masked attention runs on cuDNN's
   runtime-compiled kernels, which NVRTC builds from the toolkit's `libnvrtc.so.12`.
 - Intel oneAPI MKL 2024.2.0 and Intel IPP ICV 2026.0.0, static libraries, which you download
-  yourself. MKL supplies torch's CPU `exp` and `log` (the sigma schedules) and IPP the uint8
-  bicubic resize OpenCV hands to it (Depth Anything). Both are linked into the binary, so a machine
-  that only runs rustyui needs nothing else installed. Follow
+  yourself (or fetch with [`scripts/install-deps.sh`](scripts/install-deps.sh)). MKL supplies
+  torch's CPU `exp` and `log` (the sigma schedules) and IPP the uint8 bicubic resize OpenCV hands
+  to it (Depth Anything). Both are linked into the binary, so a machine that only runs rustyui
+  needs nothing else installed. Follow
   [`third_party/intel-mkl/README.md`](third_party/intel-mkl/README.md) and
   [`third_party/intel-ippicv/README.md`](third_party/intel-ippicv/README.md), then point `MKLROOT`
-  and `IPPICV_ROOT` at the unpacked copies. The build stops with a message naming the missing file
-  when either is not found.
+  and `IPPICV_ROOT` at the unpacked copies if not in `~/.local`. The build stops with a message
+  naming the missing file when either is not found.
 - Rust 1.99.0, which [`rust-toolchain.toml`](rust-toolchain.toml) pins, and `cmake` (the
   sentencepiece crate builds with it).
-- For the editor, [bun](https://bun.sh) (CI uses 1.4.2) and Node.js 22 or newer.
+- For the editor, [bun](https://bun.sh) (CI and the dev container pin 1.4.2) and Node.js 22 or newer.
 - For video, the `ffmpeg` program. ComfyUI encodes through PyAV's own FFmpeg 8.1.2 libraries; with
-  PyAV's build of those libraries (rustyui now fetches 8.1.3-1, since 8.1.2-1 was withdrawn; see [`third_party/ffmpeg-pyav/README.md`](third_party/ffmpeg-pyav/README.md),
+  PyAV's build of those libraries (rustyui now fetches 8.1.3-1, since 8.1.2-1 was withdrawn; see [`third_party/ffmpeg-pyav/README.md`](third_party/ffmpeg-pyav/README.md) or pass `--with-ffmpeg` to `scripts/install-deps.sh`,
   located by `RUSTYUI_FFMPEG_LIB`) rustyui writes the same packets. Without them it uses the
   system's FFmpeg, whose AAC encoder can differ, and says so once.
 
-Every tool above is pinned by version and checksum in a container, [`dev/`](dev/README.md), which
-is the simplest way to get a working build of the backend (bun is not in it).
+Every tool above is pinned by version and checksum in the container under [`dev/`](dev/README.md),
+which works with Docker and rootless Podman.
 
 ### Building
 
 ```bash
 git clone https://github.com/gabeparra/rustyui.git && cd rustyui
+./scripts/install-deps.sh
 (cd frontend && bun install --frozen-lockfile && bun run build)
 cargo build --release
 cargo test --release -p rustyui-backend
@@ -426,30 +515,8 @@ systemctl --user daemon-reload && systemctl --user enable --now rustyui-backend.
 
 After installing a new build, `systemctl --user stop rustyui-backend`: the next request starts it.
 
-### Inside ComfyUI
-
-The node pack in [`comfyui-rustyui/`](comfyui-rustyui/README.md) adds one node to ComfyUI, **Run
-on rustyui**. Put it in any workflow and queue as usual: if the engine is not already running, the
-node pack starts `rustyui-backend` itself with ComfyUI's own models and output folders, unloads
-ComfyUI's models while the engine renders, and shows the pictures or video on that node and in its
-queue. The started backend unloads after 90 s idle and exits after 120 s idle. Switch the node off
-to render in ComfyUI again. It needs nothing beyond ComfyUI, a built `rustyui-backend` binary and
-Python's standard library.
-
-```bash
-ln -s ~/rustyui/comfyui-rustyui /path/to/ComfyUI/custom_nodes/comfyui-rustyui
-```
-
-Restart ComfyUI and add **Run on rustyui** to a workflow. The binary must already be built and
-findable (`RUSTYUI_BACKEND`, on `PATH`, in `~/.local/bin/rustyui-backend`, or in the symlinked
-checkout's `target/release/` or `target-dev/release/`). Running the backend as a systemd service
-([Running as a service](#running-as-a-service)) is optional; if a backend is already answering on
-that URL, the node pack uses it instead of starting another copy.
-
-With the engine writing into ComfyUI's output folder, both programs keep their results in one
-place. The whole workflow runs in the engine, so every node in it has to be one rustyui runs
-([Supported nodes](#supported-nodes)); a workflow with another node is refused, naming it. See the
-node pack's [README](comfyui-rustyui/README.md) for the details.
+To run workflows directly from inside an existing ComfyUI install (with automatic on-demand startup
+of `rustyui-backend`), see [Inside ComfyUI](#inside-comfyui).
 
 ### ComfyUI's editor without ComfyUI
 
@@ -961,7 +1028,8 @@ rustyui/
 ├── comfyui-rustyui/         the ComfyUI node pack ("Run on rustyui")
 ├── third_party/             patched candle crates and vendored native dependencies
 ├── deploy/                  systemd user socket and service
-├── dev/                     the pinned build container
+├── dev/                     the pinned Docker / Podman build container
+├── scripts/                 host dependency installer (Intel MKL and IPP ICV)
 ├── docs/                    pictures and example outputs
 └── examples/                ComfyUI API graphs
 ```

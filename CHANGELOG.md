@@ -26,10 +26,17 @@ All notable changes to rustyui are listed here. The format follows
 - Optional precompiled SDXL kernels and experimental UNet, VAE, feed-forward and
   ESRGAN paths. See the [validation guide](docs/sdxl-validation.md) for checks and
   fallbacks. The approximate `--half-final` upscale is a separate opt-in.
+- `scripts/install-deps.sh`, a host setup script that downloads and SHA-256-verifies Intel MKL
+  2024.2.0 and IPP ICV 2026.0.0 (and optionally PyAV's FFmpeg 8.1.3 with `--with-ffmpeg`) into
+  `~/.local`.
+- Docker support in `dev/build-image.sh` and `dev/run.sh` (auto-detecting Docker or rootless
+  Podman, matching host UID/GID) and pinned Bun 1.4.2 in `dev/Containerfile` so the container can
+  build the editor too.
 - `comfyui-rustyui/`, a ComfyUI node pack: a **Run on rustyui** node sends the workflow to
   rustyui-backend and shows the result in ComfyUI. On a loopback URL the pack starts
   `rustyui-backend` itself when nothing is answering, using ComfyUI's models and output folders.
-- The README's install paths, including ComfyUI's official editor (`comfyui-frontend-package`)
+- Updated README structure leading with benchmarks, Docker/Podman/host install paths, ComfyUI
+  drop-in setup, first-picture steps, and ComfyUI's official editor (`comfyui-frontend-package`)
   served by the backend with `--frontend`.
 - Nodes: `PreviewImage`, `ImageInvert`, `ImageBatch`, `EmptyImage`, `ImageCrop`,
   `RepeatImageBatch`, `ImageFlip`, `ImageRotate`, `ConditioningZeroOut`, `PrimitiveString`,

@@ -8,6 +8,12 @@ All notable changes to rustyui are listed here. The format follows
 
 ### Added
 
+- Undo and redo in the node graph (**Undo**, `Ctrl+Z`, `Ctrl+Shift+Z`). They cover every edit, and
+  bring back a graph that **Open**, **Default** or **Open graph** replaced
+  ([#10](https://github.com/gabeparra/rustyui/issues/10)).
+- **Stop** in the node graph's top bar, **Remove** on each waiting prompt, and **Cancel all**.
+- The node graph outlines the nodes at fault in red, both when a graph is refused and when a render
+  fails in one of them. A loop in the links is reported before anything is queued.
 - `POST /rustyui/cancel` with `{"ids": [...]}` stops or unqueues each prompt, whichever it needs.
 - A graph is checked when it arrives. A broken link, a missing model file, an unknown sampler or a
   number out of range is refused with a 400 and ComfyUI's `node_errors`, which name the node and the
@@ -71,6 +77,12 @@ All notable changes to rustyui are listed here. The format follows
 - A denoise so small that its whole schedule would not fit in memory is refused.
 - A stop sent just as a prompt starts is no longer lost.
 - Videos in the graph view's queue and viewer keep to their frames.
+- The node graph starts by itself once the backend answers. If the backend was away when the page
+  opened, the editor used to stay dead until a reload.
+- A picture, a progress outline or an error goes on the graph that was queued, not on another one
+  opened since. Node ids repeat between graphs.
+- Queueing during a slow poll no longer leaves a second polling loop running.
+- A file that holds no graph leaves the open one as it was.
 - A number sent as `832.0` or `"832"` is read as 832. It used to count as missing, so a width of
   832.0 rendered at 1024.
 - A prompt that is taken off the queue, stopped while it waits for the card, or lost to a crashed
@@ -106,6 +118,8 @@ All notable changes to rustyui are listed here. The format follows
 - A prompt that has waited 30 minutes for a busy ComfyUI on the same card fails and says so. It used
   to start anyway, beside ComfyUI's own work. The prompt writer's limit is now 40 minutes, that wait
   included, and a request that runs out of time leaves the queue.
+- The queue panel loads small thumbnails instead of every full picture. A hidden tab stops polling
+  an idle backend, so the backend can exit.
 - SDXL releases unused text and image tensors earlier. ESRGAN reuses tile storage,
   reads a PyTorch archive directory once per bulk load and can keep supported image
   reductions on the GPU.

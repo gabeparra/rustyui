@@ -725,7 +725,9 @@ ComfyUI graphs and A1111/Forge `parameters` text.
 
 **`/#graph`: the node graph.** A LiteGraph node editor with a queue, a history with thumbnails, and
 a picture viewer. It reads the backend's nodes from `/object_info`, so it offers only what rustyui
-runs, with the installed models in each combo.
+runs, with the installed models in each combo. Undo and redo cover every edit and every graph you
+open. **Stop** ends the prompt that is rendering, and **Remove** takes a waiting one off the queue. A
+node that a check or a render fails in is outlined in red.
 
 In both views only what an output node needs is run, in ComfyUI's order, after the graph is checked.
 
@@ -968,9 +970,8 @@ download instructions for Intel MKL, Intel IPP ICV and PyAV's FFmpeg.
   from one start to the next (see [Supported models](#supported-models); the bf16 DiT matches).
 - Exactness is checked against one reference setup (above). On other GPUs, CPUs or library
   versions the numbers can differ, as ComfyUI's own would.
-- The node graph has no undo or interrupt button, and ComfyUI subgraphs open there as red nodes.
-  The form has an interrupt button; a graph with subgraphs needs ComfyUI's editor, through
-  [the node pack](#inside-comfyui) or [on its own](#comfyuis-editor-without-comfyui).
+- ComfyUI subgraphs open in the node graph as red nodes. A graph with subgraphs needs ComfyUI's
+  editor, through [the node pack](#inside-comfyui) or [on its own](#comfyuis-editor-without-comfyui).
 
 Next:
 

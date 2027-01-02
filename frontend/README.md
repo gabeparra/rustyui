@@ -75,6 +75,7 @@ LiteGraph's controls, as in ComfyUI:
 | Keybind | Explanation |
 |---|---|
 | `Ctrl` + `Enter` | Queue the graph (the number box beside **Queue** queues several; seeds follow *control after generate*) |
+| `Ctrl` + `Z` / `Ctrl` + `Shift` + `Z` | Undo and redo, opening another graph included (in a prompt box, the browser's own) |
 | `Ctrl` + `S` | Save the workflow, in ComfyUI's format |
 | `Ctrl` + `O` | Open a workflow, an API graph or a PNG (or drop one on the canvas) |
 | `Ctrl` + `A` | Select all nodes |
@@ -96,7 +97,8 @@ LiteGraph's controls, as in ComfyUI:
   **Free VRAM** unloads the backend's models.
 - Only what a Save node needs is sent, and it is checked first: nodes the backend does not run
   (shown red), inputs left unconnected and choices the backend does not have are listed, and
-  nothing is queued.
+  nothing is queued. The nodes at fault are outlined red, as is the one a render failed in.
+- **Stop** in the top bar ends the prompt rendering. In the queue each waiting one has **Remove**.
 - The queue panel lists every prompt the backend ran, from either view or from a script, with its
   pictures. **Open graph** puts a prompt's graph back on the canvas, **Forget** takes it off the
   list (the files stay). A picture opens large in the viewer, with its own graph a click away.
@@ -114,6 +116,9 @@ LiteGraph's controls, as in ComfyUI:
 | `src/graph/registry.ts` | the backend's `/object_info` as LiteGraph node types, registered as ComfyUI registers them (link inputs as slots, values as widgets in the definition's order, *control after generate* after a seed), plus ComfyUI's editor-only nodes: Note, Reroute, PrimitiveNode |
 | `src/graph/prompt.ts` | the graph as ComfyUI's API prompt (as ComfyUI's `graphToPrompt` builds it), and the check before queueing |
 | `src/graph/load.ts` | opening workflows, API graphs and PNGs; the default graph |
+| `src/graph/undo.ts` | undo and redo, over whole graphs |
+| `src/jobs.ts` | which graph each prompt was queued from, so its pictures and errors land there |
+| `src/poller.ts` | the graph view's one polling loop |
 | `src/graph/textarea.ts` | prompt boxes as real textareas over the canvas, as ComfyUI has them |
 | `src/components/QueuePanel.vue` | the queue and history |
 | `src/api.ts` | the backend's routes and what they answer |
@@ -126,8 +131,8 @@ LiteGraph's controls, as in ComfyUI:
   `/api/free`.
 - rustyui's own routes, under `/rustyui`: `/rustyui/status` (polled while rendering: the queue, the
   node running and its sampler step, whether a prompt writer is loaded), `/rustyui/history` (every
-  prompt the backend has run, with the graph each one ran), `/rustyui/history/forget` and
-  `/rustyui/write`.
+  prompt the backend has run, with the graph each one ran), `/rustyui/history/forget`,
+  `/rustyui/cancel`, `/rustyui/thumb` (the small pictures in the queue) and `/rustyui/write`.
 
 Pictures go to the backend's output folder, named from the `SaveImage` prefix (`rustyui` unless
 `--prefix` says otherwise) as `rustyui_00001_.png` and on. Each holds ComfyUI's `prompt` chunk (the
@@ -138,6 +143,6 @@ workflow format). The form shows each result's settings as A1111-style infotext 
 
 - Only the backend's nodes: the root README lists them. The form builds SDXL graphs only; the graph
   view also plays LTX-2.3 videos from `SaveVideo` in its queue and viewer.
-- The graph view has no undo and no interrupt button (the form has the button).
+- A stop takes effect between sampler steps and nodes, so a decode or an upscale finishes first.
 - Progress is polled (`/rustyui/status`), not taken from the websocket.
 - ComfyUI subgraphs open in the graph view as red nodes; open those graphs in ComfyUI.

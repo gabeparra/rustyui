@@ -17,7 +17,11 @@ export interface Built {
   prompt: Record<string, PromptNode>
   /** why it cannot run as it is, one line each; empty when it can */
   problems: string[]
+  /** the nodes those are about, by id */
+  faulty: string[]
 }
+
+const CYCLE = Symbol('cyclic link')
 
 type Ref = [string, number]
 const isRef = (v: unknown): v is Ref => Array.isArray(v) && v.length === 2 && typeof v[0] === 'string'
@@ -31,7 +35,7 @@ function source(graph: LGraph, node: LGraphNode, slot: number, seen = new Set<st
   const from = graph.getNodeById(link.origin_id)
   if (!from) return undefined
   const key = `${from.id}:${link.origin_slot}`
-  if (seen.has(key)) return undefined
+  if (seen.has(key)) return CYCLE
   seen.add(key)
   if (from.type === 'PrimitiveNode') return from.widgets?.[0]?.value
   if (from.type === 'Reroute') return source(graph, from, 0, seen)
@@ -48,6 +52,7 @@ const NOT_RUN = 'is not something rustyui runs (yet)'
 
 export function graphToPrompt(graph: LGraph): Built {
   const all: Record<string, PromptNode> = {}
+  const cyclicSources = new Set<string>()
   /** nodes the backend does not run, by id */
   const missing = new Map<string, { title: string; type: string }>()
   const nodes = [...(graph._nodes as LGraphNode[])].sort((a, b) => Number(a.id) - Number(b.id))
@@ -67,20 +72,34 @@ export function graphToPrompt(graph: LGraph): Built {
     node.inputs.forEach((input, i) => {
       if (!names.has(input.name)) return
       const v = source(graph, node, i)
-      if (v !== undefined) inputs[input.name] = v
+      if (v === CYCLE) cyclicSources.add(String(node.id))
+      else if (v !== undefined) inputs[input.name] = v
     })
     all[String(node.id)] = { class_type: type, inputs, _meta: { title: node.title } }
   }
 
   // what the outputs need, walking back along the links
   const problems: string[] = []
+  const faulty = new Set<string>()
+  const problem = (id: string, text: string) => {
+    problems.push(text)
+    faulty.add(id)
+  }
   const need = new Set<string>()
+  const active = new Set<string>()
   const walk = (id: string) => {
+    if (active.has(id)) {
+      problem(id, `cycle in the connections to node #${id}`)
+      return
+    }
     if (need.has(id)) return
+    if (cyclicSources.has(id)) problem(id, `cycle in a bypass or reroute feeding node #${id}`)
+    active.add(id)
     need.add(id)
     const m = missing.get(id)
-    if (m) problems.push(`${m.title}: ${m.type} ${NOT_RUN}`)
+    if (m) problem(id, `${m.title}: ${m.type} ${NOT_RUN}`)
     for (const v of Object.values(all[id]?.inputs ?? {})) if (isRef(v)) walk(v[0])
+    active.delete(id)
   }
   for (const [id, n] of Object.entries(all)) if (info[n.class_type]?.output_node) walk(id)
   if (!need.size && missing.size) {
@@ -111,15 +130,15 @@ export function graphToPrompt(graph: LGraph): Built {
       if (isValueInput(spec)) {
         const values = comboValues(spec)
         if (values && !isRef(v) && v !== undefined && !values.includes(String(v))) {
-          problems.push(`${n._meta.title}: ${name} "${v}" is not one the backend has`)
+          problem(id, `${n._meta.title}: ${name} "${v}" is not one the backend has`)
         }
       } else if (v === undefined && !optional.has(name)) {
-        problems.push(`${n._meta.title}: ${name} is not connected`)
+        problem(id, `${n._meta.title}: ${name} is not connected`)
       }
     }
     prompt[id] = n
   }
-  return { prompt, problems }
+  return { prompt, problems, faulty: [...faulty] }
 }
 
 /** The prompt text going into a sampler's positive (through Concat and the like), for the queue's titles. */

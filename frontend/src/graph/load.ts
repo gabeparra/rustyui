@@ -136,26 +136,31 @@ export function loadApiGraph(graph: LGraph, api: Record<string, any>): Opened {
   return { kind: 'api', missing: [...new Set(missing)] }
 }
 
-/** Anything the editor opens: a workflow or API graph as JSON, or a PNG with either inside. */
-export async function openFile(graph: LGraph, file: File): Promise<Opened> {
+type Load = (graph: LGraph) => Opened
+
+/**
+ * Anything the editor opens: a workflow or API graph as JSON, or a PNG with either inside. Answers
+ * what puts it on the canvas, so a file that holds no graph leaves the open one alone.
+ */
+export async function openFile(file: File): Promise<Load> {
   const buf = await file.arrayBuffer()
   if (file.type === 'image/png' || file.name.toLowerCase().endsWith('.png')) {
     const text = pngText(buf)
     if (text.workflow) {
       const wf = JSON.parse(text.workflow)
-      if (isWorkflow(wf)) return loadWorkflow(graph, wf)
+      if (isWorkflow(wf)) return (graph) => loadWorkflow(graph, wf)
     }
-    if (text.prompt) return loadApiGraph(graph, JSON.parse(text.prompt))
+    if (text.prompt) return openJson(JSON.parse(text.prompt))
     if (text.parameters) throw new Error('an A1111/Forge picture holds generation parameters, not a ComfyUI graph, so there is nothing to open')
     throw new Error('this PNG holds no graph')
   }
-  return openJson(graph, JSON.parse(new TextDecoder().decode(buf)))
+  return openJson(JSON.parse(new TextDecoder().decode(buf)))
 }
 
-export function openJson(graph: LGraph, j: any): Opened {
-  if (isWorkflow(j)) return loadWorkflow(graph, j)
-  if (isApiGraph(j)) return loadApiGraph(graph, j)
-  if (j?.prompt && isApiGraph(j.prompt)) return loadApiGraph(graph, j.prompt)
+export function openJson(j: any): Load {
+  if (isWorkflow(j)) return (graph) => loadWorkflow(graph, j)
+  if (isApiGraph(j)) return (graph) => loadApiGraph(graph, j)
+  if (j?.prompt && isApiGraph(j.prompt)) return (graph) => loadApiGraph(graph, j.prompt)
   throw new Error('neither a workflow nor an API graph')
 }
 

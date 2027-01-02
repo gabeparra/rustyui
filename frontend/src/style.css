@@ -45,12 +45,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
   background: #262626; border: 1px solid #3a3a3a; border-radius: 6px; padding: 5px 10px; cursor: pointer; white-space: nowrap;
 }
 .bar button:hover { background: #303030; border-color: #4a4a4a; }
+.bar button:disabled { opacity: .45; cursor: default; }
+.bar button.stop { border-color: #7a3030; color: #ffb0b0; }
 .bar button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; padding: 5px 16px; }
 .bar button.primary:hover { background: #dc7a3a; }
 .batch { width: 52px; background: #1f1f1f; border: 1px solid #3a3a3a; border-radius: 6px; padding: 4px 6px; }
 .idea { width: 240px; min-width: 0; background: #1f1f1f; border: 1px solid #3a3a3a; border-radius: 6px; padding: 4px 8px; }
 .sep { width: 1px; align-self: stretch; margin: 10px 2px; background: #2c2c2c; }
 .spacer { flex: 1; }
+.pinned { display: flex; gap: 8px; }
 .pill {
   display: flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
   background: #1f1f1f; border: 1px solid #333; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -94,6 +97,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .cerr { margin-top: 5px; color: #ff9a9a; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
 .thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 5px; margin-top: 7px; }
 .thumbs img, .thumbs video { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 5px; cursor: zoom-in; background: #111; }
+.acts button:disabled { opacity: .5; cursor: default; }
+.phead button { background: #2b2b2b; border: 1px solid #3c3c3c; border-radius: 5px; padding: 1px 9px; cursor: pointer; font-size: 12px; }
+.phead button:hover { background: #353535; }
 .acts { display: flex; gap: 6px; margin-top: 7px; }
 .acts button, .lacts button, .lacts .button {
   background: #2b2b2b; border: 1px solid #3c3c3c; border-radius: 5px; padding: 3px 9px; cursor: pointer; font-size: 12px;
@@ -127,4 +133,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .panel { border-left: 0; border-top: 1px solid #2c2c2c; }
   .bar { overflow-x: auto; }
   .brand span, .sep, .progress { display: none; }
+  /* the tools scroll sideways; Stop and the queue stay in reach */
+  .pinned { position: sticky; right: -10px; margin-right: -10px; padding: 8px 10px; background: var(--bar); box-shadow: -8px 0 8px var(--bar); }
+  /* over the graph, not over the queue's buttons */
+  .toasts, .app.panel-open .toasts { left: 10px; right: 10px; top: calc(var(--bar-h) + 10px); bottom: auto; }
 }

@@ -9,6 +9,9 @@ All notable changes to rustyui are listed here. The format follows
 ### Added
 
 - `POST /rustyui/cancel` with `{"ids": [...]}` stops or unqueues each prompt, whichever it needs.
+- A graph is checked when it arrives. A broken link, a missing model file, an unknown sampler or a
+  number out of range is refused with a 400 and ComfyUI's `node_errors`, which name the node and the
+  input. Some of these used to show up only after a full render.
 - SDXL can replay eligible denoising steps with `--cuda-graph`, postpone decode with
   `--phased` and move patched UNet weights to host RAM with `--park-unet` or `--pin-unet`.
   Use `extra_data.rustyui_sdxl` to choose settings for an individual request.
@@ -68,6 +71,8 @@ All notable changes to rustyui are listed here. The format follows
 - A denoise so small that its whole schedule would not fit in memory is refused.
 - A stop sent just as a prompt starts is no longer lost.
 - Videos in the graph view's queue and viewer keep to their frames.
+- A number sent as `832.0` or `"832"` is read as 832. It used to count as missing, so a width of
+  832.0 rendered at 1024.
 - A prompt that is taken off the queue, stopped while it waits for the card, or lost to a crashed
   worker now ends in `/history` too, so a script waiting on `/history/<id>` sees it end. It ends as
   an `error`, as in ComfyUI, with `cancelled: true` in `/rustyui/history` when someone stopped it.

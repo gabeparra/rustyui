@@ -40,6 +40,7 @@
 
 use crate::graph::{self, Engine};
 use crate::progress::Interrupted;
+use crate::validate;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -1228,6 +1229,15 @@ fn set_choices(spec: &mut Value, names: Vec<String>) {
     }
 }
 
+/// Checks the nodes `ids` of a graph against what each takes, putting its numbers right
+/// (validate.rs); answers ComfyUI's node_errors. The specs are /object_info's, without listing the
+/// models folder: a file is looked up by its name.
+fn check_inputs(graph: &mut Value, ids: &[String], models: &Path) -> serde_json::Map<String, Value> {
+    static SPECS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let specs = SPECS.get_or_init(|| object_info(Path::new("/nonexistent"), None, "", false));
+    graph.as_object_mut().map(|g| validate::inputs(g, ids, specs, models)).unwrap_or_default()
+}
+
 /// Every file name in the graph (an output prefix, a model) that would leave its folder, so a
 /// graph is refused when it arrives rather than after it has rendered.
 fn escaping_names(graph: &Value) -> Vec<String> {
@@ -1486,7 +1496,7 @@ fn queue_prompt(srv: &Arc<Server>, req: tiny_http::Request, body: &[u8]) {
         Ok(v) => v,
         Err(e) => return json_reply(req, 400, json!({"error": {"type": "invalid_json", "message": e.to_string()}, "node_errors": {}})),
     };
-    let Some(g) = parsed.get("prompt").cloned() else {
+    let Some(mut g) = parsed.get("prompt").cloned() else {
         let error = json!({"type": "no_prompt", "message": "No prompt provided", "details": "No prompt provided", "extra_info": {}});
         return json_reply(req, 400, json!({"error": error, "node_errors": {}}));
     };
@@ -1568,9 +1578,19 @@ fn queue_prompt(srv: &Arc<Server>, req: tiny_http::Request, body: &[u8]) {
                            "details": "the graph has no SaveImage or SaveVideo node to run", "extra_info": {}});
         return json_reply(req, 400, json!({"error": error, "node_errors": {}}));
     }
-    // a loop in the links is refused here: the engine walks them
-    if let Some(Err(e)) = g.as_object().map(|nodes| crate::validate::dependencies(nodes, &outputs)) {
-        return refuse_prompt(req, "prompt_outputs_failed_validation", &e.to_string());
+    let needed = match g.as_object().map(|nodes| validate::dependencies(nodes, &outputs)) {
+        Some(Ok(ids)) => ids,
+        Some(Err(err)) => return refuse_prompt(req, "prompt_outputs_failed_validation", &err.to_string()),
+        None => vec![],
+    };
+    let errors = check_inputs(&mut g, &needed, &srv.models);
+    if !errors.is_empty() {
+        let msg = validate::summary(&errors);
+        return json_reply(
+            req,
+            400,
+            json!({"error": {"type": "prompt_outputs_failed_validation", "message": msg, "details": msg, "extra_info": {}}, "node_errors": errors}),
+        );
     }
     // ComfyUI's extra_data: the client's, its client_id, where it came from, less the sensitive
     // keys (rustyui keeps none of them), and when it was queued
@@ -2452,5 +2472,154 @@ mod tests {
         let ui = load_ui(&file);
         assert_eq!((&ui[0]["status"], &ui[1]["status"]), (&json!("success"), &json!("lost")));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The editor's default graph with a LoRA and an upscale, its models made up.
+    fn text_to_image(models: &Path) -> Value {
+        for (dir, name) in
+            [("checkpoints", "m.safetensors"), ("loras", "sub/l.safetensors"), ("upscale_models", "u.pth"), ("upscale_models", "notes.txt")]
+        {
+            let file = models.join(dir).join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"x").unwrap();
+        }
+        json!({
+            "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "m.safetensors"}},
+            "10": {"class_type": "LoraLoader", "inputs": {"model": ["4", 0], "clip": ["4", 1], "lora_name": "sub/l.safetensors", "strength_model": 1, "strength_clip": 0.5}},
+            "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "a wolf", "clip": ["10", 1]}},
+            "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": [10, 1]}},
+            "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 832, "height": 1216, "batch_size": 1}},
+            "3": {"class_type": "KSampler", "inputs": {"model": ["10", 0], "seed": u64::MAX, "steps": 28, "cfg": 5, "sampler_name": "euler_ancestral",
+                  "scheduler": "karras", "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0], "denoise": 1}},
+            "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+            "11": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": "u.pth"}},
+            "12": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["11", 0], "image": ["8", 0]}},
+            "13": {"class_type": "ImageScale", "inputs": {"image": ["12", 0], "upscale_method": "lanczos", "width": 1248, "height": 1824, "crop": "disabled"}},
+            "9": {"class_type": "SaveImage", "inputs": {"images": ["13", 0], "filename_prefix": "x/y"}},
+        })
+    }
+
+    fn checked(g: &mut Value, models: &Path) -> serde_json::Map<String, Value> {
+        let ids = validate::dependencies(g.as_object().unwrap(), &outputs_of(g)).unwrap();
+        check_inputs(g, &ids, models)
+    }
+
+    #[test]
+    fn a_graph_is_checked_before_it_is_queued() {
+        let models = std::env::temp_dir().join(format!("rustyui-models-{}", new_id()));
+        let good = text_to_image(&models);
+        let mut same = good.clone();
+        assert!(checked(&mut same, &models).is_empty());
+        assert_eq!(same, good, "a graph that can run is queued as it came");
+
+        for (node, input, v, kind) in [
+            ("13", "upscale_method", json!("area"), "value_not_in_list"), // found only after the render before
+            ("13", "width", json!(-8), "value_smaller_than_min"),
+            ("3", "steps", json!(0), "value_smaller_than_min"),
+            ("3", "denoise", json!(1.5), "value_bigger_than_max"),
+            ("3", "sampler_name", json!("heun"), "value_not_in_list"),
+            ("3", "cfg", json!("high"), "invalid_input_type"),
+            ("3", "positive", json!(["5", 0]), "return_type_mismatch"),
+            ("3", "model", json!(["4", 7]), "bad_linked_input"),
+            ("3", "model", json!(["77", 0]), "bad_linked_input"), // no such node: the one holding the link is named
+            ("3", "model", json!("m.safetensors"), "required_input_missing"),
+            ("6", "text", json!(["5", 0]), "return_type_mismatch"), // was an empty prompt
+            ("6", "text", Value::Null, "required_input_missing"),
+            ("10", "lora_name", json!("gone.safetensors"), "value_not_in_list"),
+            ("11", "model_name", json!("sub"), "value_not_in_list"),
+            ("11", "model_name", json!("notes.txt"), "value_not_in_list"), // there, but not a model
+        ] {
+            let mut g = good.clone();
+            g[node]["inputs"][input] = v.clone();
+            let errors = checked(&mut g, &models);
+            assert_eq!(errors.keys().collect::<Vec<_>>(), [node], "{input} {v}");
+            let e = &errors[node]["errors"][0];
+            assert_eq!((&e["type"], &e["extra_info"]["input_name"]), (&json!(kind), &json!(input)), "{v}");
+            assert!(
+                validate::summary(&errors).starts_with(&format!("{} (node {node}): {input}: ", good[node]["class_type"].as_str().unwrap()))
+            );
+        }
+
+        // what no output needs does not run, and is not held against the graph
+        let mut g = good.clone();
+        g["99"] = json!({"class_type": "KSampler", "inputs": {}});
+        assert!(checked(&mut g, &models).is_empty());
+        fs::remove_dir_all(&models).unwrap();
+    }
+
+    #[test]
+    fn numbers_written_another_way_mean_what_they_say() {
+        let models = std::env::temp_dir().join(format!("rustyui-models-{}", new_id()));
+        let mut g = text_to_image(&models);
+        // the engine read each of these as "not a number" and took its default: 1024, strength 1
+        g["5"]["inputs"]["width"] = json!(832.0);
+        g["5"]["inputs"]["height"] = json!("1216");
+        g["10"]["inputs"]["strength_model"] = json!("0.25");
+        assert!(checked(&mut g, &models).is_empty());
+        assert_eq!((&g["5"]["inputs"]["width"], &g["5"]["inputs"]["height"]), (&json!(832), &json!(1216)));
+        assert_eq!(g["10"]["inputs"]["strength_model"], json!(0.25));
+        assert_eq!(g["3"]["inputs"]["seed"], json!(u64::MAX));
+        fs::remove_dir_all(&models).unwrap();
+    }
+
+    #[test]
+    fn what_the_engine_takes_more_widely_than_its_definitions_is_not_refused() {
+        let models = std::env::temp_dir().join(format!("rustyui-models-{}", new_id()));
+        let mut g = text_to_image(&models);
+        for (dir, name) in [("text_encoders", "qwen.safetensors"), ("vae", "wan.safetensors")] {
+            fs::create_dir_all(models.join(dir)).unwrap();
+            fs::write(models.join(dir).join(name), b"x").unwrap();
+        }
+        // what tools leave out and the engine has a default for
+        g["3"]["inputs"].as_object_mut().unwrap().remove("denoise");
+        g["8"] =
+            json!({"class_type": "VAEDecodeTiled", "inputs": {"samples": ["20", 0], "vae": ["4", 2], "tile_size": 512, "overlap": 64}});
+        g["20"] = json!({"class_type": "LatentUpscaleBy", "inputs": {"samples": ["3", 0], "upscale_method": "bicubic", "scale_by": 1.5}});
+        // numbers among the choices, as JavaScript and the editor write them
+        for factor in [json!(1), json!(1.0), json!("1")] {
+            g["12"] = json!({"class_type": "RIFE VFI", "inputs": {"frames": ["8", 0], "ckpt_name": "rife47.pth", "clear_cache_after_n_frames": 10,
+                "multiplier": 2, "fast_mode": true, "ensemble": true, "scale_factor": factor}});
+            let errors = checked(&mut g.clone(), &models);
+            assert!(errors.is_empty(), "{}", validate::summary(&errors));
+        }
+        let mut anima = json!({
+            "1": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen.safetensors", "type": "qwen_image"}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a fox", "clip": ["1", 0]}},
+            "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "x", "images": ["3", 0], "extra": [true, 0]}},
+            "3": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["4", 0]}},
+            "4": {"class_type": "VAELoader", "inputs": {"vae_name": "wan.safetensors"}},
+            "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+            "true": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["2", 0]}},
+        });
+        let errors = checked(&mut anima, &models);
+        assert!(errors.is_empty(), "{}", validate::summary(&errors));
+        fs::remove_dir_all(&models).unwrap();
+    }
+
+    #[test]
+    fn the_graphs_that_come_with_rustyui_pass_as_they_are() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let models = std::env::temp_dir().join(format!("rustyui-models-{}", new_id()));
+        let mut seen = 0;
+        let examples = fs::read_dir(root.join("../examples")).unwrap().map(|e| e.unwrap().path());
+        for file in examples.chain([root.join("refs/fixtures/readme-graph.json")]).filter(|f| f.extension().is_some_and(|e| e == "json")) {
+            let g: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            for node in g.as_object().unwrap().values() {
+                for (input, dir) in [("ckpt_name", "checkpoints"), ("lora_name", "loras"), ("model_name", "upscale_models")] {
+                    if let Some(name) = node["inputs"][input].as_str() {
+                        let made = models.join(dir).join(name);
+                        fs::create_dir_all(made.parent().unwrap()).unwrap();
+                        fs::write(made, b"x").unwrap();
+                    }
+                }
+            }
+            let mut same = g.clone();
+            let errors = checked(&mut same, &models);
+            assert!(errors.is_empty(), "{}: {}", file.display(), validate::summary(&errors));
+            assert_eq!(same, g, "{}", file.display());
+            seen += 1;
+        }
+        assert!(seen >= 4);
+        fs::remove_dir_all(&models).unwrap();
     }
 }

@@ -679,7 +679,7 @@ ComfyUI's routes, each also under `/api/`:
 
 | Route | |
 |---|---|
-| `POST /prompt` | `{"prompt", "client_id", "extra_data": {"extra_pnginfo": {...}}}`, `front`, partial execution. Answers `{"prompt_id", "number", "node_errors"}` |
+| `POST /prompt` | `{"prompt", "client_id", "extra_data": {"extra_pnginfo": {...}}}`, `front`, partial execution. Answers `{"prompt_id", "number", "node_errors"}`. A graph with a broken link, a missing model file or a value out of range gets a 400, with `node_errors` naming each node and input |
 | `GET /prompt`, `GET/POST /queue` | the queue; `POST /queue` clears or deletes entries |
 | `GET /history[/<id>]`, `POST /history` | ComfyUI's history entries, with `outputs.<node>.images` |
 | `GET /jobs[/<id>]`, `POST /jobs/<id>/cancel`, `POST /jobs/cancel` | the jobs API ComfyUI's editor uses for its queue and history |

@@ -1,7 +1,59 @@
-//! Checks a graph before anything walks it.
+//! Checks a graph when it arrives, as ComfyUI's validate_prompt does, so that a wrong link, a
+//! missing model or a bad number is refused there and then, with the node it is in. The engine
+//! reads inputs as it reaches them: without this, a typo in an ImageScale is found only once the
+//! picture it would scale has been rendered.
+//!
+//! The rules are the nodes' own /object_info entries. As in ComfyUI a number may arrive as
+//! another kind of number or as text (832.0 or "832" for a width) and is put right in the graph.
+//! An input whose kind is not known here (ComfyUI's dynamic combos, a custom node's own widgets)
+//! is left for the node to judge, and so is a choice from a list taken from ComfyUI, which the
+//! engine may read more widely: a graph the engine can run is never refused.
 
-use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+/// Kinds that only ever come from another node.
+const LINKED: [&str; 15] = [
+    "MODEL",
+    "CLIP",
+    "VAE",
+    "CONDITIONING",
+    "LATENT",
+    "IMAGE",
+    "MASK",
+    "UPSCALE_MODEL",
+    "CONTROL_NET",
+    "GUIDER",
+    "NOISE",
+    "SAMPLER",
+    "SIGMAS",
+    "VIDEO",
+    "LATENT_UPSCALE_MODEL",
+];
+
+/// The nodes whose lists of choices rustyui writes itself: what it runs, no more and no less.
+/// Other lists are ComfyUI's or a custom node's.
+const OWN_CHOICES: [&str; 4] = ["KSampler", "KSamplerAdvanced", "ImageScale", "ImageScaleToTotalPixels"];
+
+/// The endings of model files, whichever loader names them.
+const MODEL_FILES: [&str; 6] = [".safetensors", ".sft", ".ckpt", ".pth", ".pt", ".bin"];
+
+/// The models folders the engine looks in for an input that names a model file.
+fn folders(class: &str, input: &str) -> Option<&'static [&'static str]> {
+    Some(match (class, input) {
+        ("CheckpointLoaderSimple" | "LTXAVTextEncoderLoader" | "LTXVAudioVAELoader", "ckpt_name") => &["checkpoints"],
+        ("LoraLoader" | "LoraLoaderModelOnly" | "CreateHookLora" | "CreateHookLoraModelOnly", "lora_name") => &["loras"],
+        ("UpscaleModelLoader", "model_name") => &["upscale_models"],
+        ("LatentUpscaleModelLoader", "model_name") => &["latent_upscale_models"],
+        ("ControlNetLoader", "control_net_name") => &["controlnet"],
+        ("UNETLoader", "unet_name") => &["diffusion_models", "unet"],
+        ("CLIPLoader", "clip_name") => &["text_encoders", "clip"],
+        ("LTXAVTextEncoderLoader", "text_encoder") => &["text_encoders"],
+        ("VAELoader", "vae_name") => &["vae"],
+        _ => return None,
+    })
+}
 
 /// A node id as a link gives it: text, or a number from some tools.
 fn link_id(id: &Value) -> String {
@@ -45,7 +97,7 @@ pub fn dependencies(graph: &Map<String, Value>, outputs: &[String]) -> anyhow::R
         if done.contains_key(&id) {
             continue;
         }
-        // a link to no node is the engine's to report
+        // a link to no node is the fault of the node holding it, which `inputs` names
         let Some(node) = graph.get(&id) else { continue };
         if !active.insert(id.clone()) {
             anyhow::bail!("cycle in the dependencies of node {id}");
@@ -58,10 +110,186 @@ pub fn dependencies(graph: &Map<String, Value>, outputs: &[String]) -> anyhow::R
     Ok(ids)
 }
 
+struct Problem {
+    kind: &'static str,
+    message: String,
+}
+
+fn problem(kind: &'static str, message: impl Into<String>) -> Problem {
+    Problem { kind, message: message.into() }
+}
+
+/// What ComfyUI's int() makes of a value: whole numbers as they are, others cut off, text read.
+fn whole(v: &Value) -> Option<i128> {
+    match v {
+        Value::Number(n) => match (n.as_u64(), n.as_i64()) {
+            (Some(u), _) => Some(u as i128),
+            (_, Some(i)) => Some(i as i128),
+            _ => n.as_f64().map(|f| f.trunc() as i128),
+        },
+        Value::String(s) => s.trim().parse().ok(),
+        Value::Bool(b) => Some(*b as i128),
+        _ => None,
+    }
+}
+
+fn float(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok().filter(|f: &f64| f.is_finite()),
+        Value::Bool(b) => Some(*b as u8 as f64),
+        _ => None,
+    }
+}
+
+fn range(name: &str, got: impl std::fmt::Display, low: bool, high: bool, opts: &Value) -> Result<(), Problem> {
+    if low {
+        return Err(problem("value_smaller_than_min", format!("{name}: {got} is smaller than the least it can be, {}", opts["min"])));
+    }
+    if high {
+        return Err(problem("value_bigger_than_max", format!("{name}: {got} is bigger than the most it can be, {}", opts["max"])));
+    }
+    Ok(())
+}
+
+/// A value input: checked, and in the kind of value the engine reads.
+fn value(class: &str, name: &str, v: &Value, spec: &Value, own: bool, models: &Path) -> Result<Value, Problem> {
+    let wrong = |want: &str| problem("invalid_input_type", format!("{name}: {v} is not {want}"));
+    if let Some(folders) = folders(class, name) {
+        let file = v.as_str().ok_or_else(|| wrong("a file name"))?;
+        let low = file.to_lowercase();
+        let there = crate::paths::contained(file).is_some_and(|rel| folders.iter().any(|f| models.join(f).join(&rel).is_file()));
+        if there && MODEL_FILES.iter().any(|e| low.ends_with(e)) {
+            return Ok(v.clone());
+        }
+        return Err(problem("value_not_in_list", format!("{name}: {file:?} is not in the models folder's {}", folders.join(" or "))));
+    }
+    let (ty, opts) = (&spec[0], &spec[1]);
+    if let Some(choices) = ty.as_array() {
+        if !own || choices.contains(v) {
+            return Ok(v.clone());
+        }
+        let known: Vec<String> = choices.iter().map(|c| c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string())).collect();
+        return Err(problem("value_not_in_list", format!("{name}: {v} is not one of {}", known.join(", "))));
+    }
+    match ty.as_str().unwrap_or("") {
+        "INT" => {
+            let n = whole(v).ok_or_else(|| wrong("a whole number"))?;
+            range(name, n, whole(&opts["min"]).is_some_and(|m| n < m), whole(&opts["max"]).is_some_and(|m| n > m), opts)?;
+            // as it came when it is one already: the picture's own copy of the graph keeps it
+            Ok(if v.is_u64() || v.is_i64() {
+                v.clone()
+            } else if let Ok(u) = u64::try_from(n) {
+                json!(u)
+            } else {
+                json!(i64::try_from(n).map_err(|_| wrong("a whole number of a size a node takes"))?)
+            })
+        }
+        "FLOAT" => {
+            let n = float(v).ok_or_else(|| wrong("a number"))?;
+            range(name, n, float(&opts["min"]).is_some_and(|m| n < m), float(&opts["max"]).is_some_and(|m| n > m), opts)?;
+            Ok(if v.is_number() { v.clone() } else { json!(n) })
+        }
+        "STRING" => match v {
+            Value::String(_) => Ok(v.clone()),
+            Value::Number(_) | Value::Bool(_) => Ok(json!(v.to_string())),
+            _ => Err(wrong("text")),
+        },
+        t if LINKED.contains(&t) => Err(problem("required_input_missing", format!("{name}: has to come from another node"))),
+        _ => Ok(v.clone()),
+    }
+}
+
+/// Whether an input left out is certain to stop the render: what only another node can give, a
+/// model file, or a prompt's text. The engine has its own defaults for most others (KSampler's
+/// denoise, VAEDecodeTiled's temporal sizes), as tools leave them out.
+fn needed(class: &str, name: &str, spec: &Value) -> bool {
+    spec[0].as_str().is_some_and(|ty| LINKED.contains(&ty))
+        || folders(class, name).is_some()
+        || (class == "CLIPTextEncode" && name == "text")
+}
+
+/// A link: its node is there, has that output, and gives what the input takes.
+fn link(name: &str, (from, out): (&Value, &Value), want: &Value, graph: &Map<String, Value>, specs: &Value) -> Result<(), Problem> {
+    let id = link_id(from);
+    let bad = |why: String| problem("bad_linked_input", format!("{name}: {why}"));
+    let node = graph.get(&id).ok_or_else(|| bad(format!("there is no node {id}")))?;
+    let out = out.as_u64().ok_or_else(|| bad(format!("{out} is not the number of an output")))? as usize;
+    let Some(outputs) = node["class_type"].as_str().and_then(|c| specs[c]["output"].as_array()) else { return Ok(()) };
+    let got = outputs.get(out).ok_or_else(|| bad(format!("node {id} has no output {out}")))?;
+    // only the kinds that are never converted: numbers, text and choices are the node's to read
+    match (want.as_str(), got.as_str()) {
+        (Some(w), Some(g)) if w != g && (LINKED.contains(&w) || LINKED.contains(&g)) && ![w, g].iter().any(|t| t.contains(['*', ','])) => {
+            Err(problem("return_type_mismatch", format!("{name}: node {id} gives {g}, and this takes {w}")))
+        }
+        (None, Some(g)) if LINKED.contains(&g) => {
+            Err(problem("return_type_mismatch", format!("{name}: node {id} gives {g}, and this takes a choice from its list")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks (and puts right) the inputs of the nodes `ids` against `specs`, /object_info's entries by
+/// class. Answers ComfyUI's node_errors, empty when the graph can run.
+pub fn inputs(graph: &mut Map<String, Value>, ids: &[String], specs: &Value, models: &Path) -> Map<String, Value> {
+    let mut errors = BTreeMap::new();
+    let mut fixed = vec![];
+    for id in ids {
+        let Some(node) = graph.get(id) else { continue };
+        let Some(class) = node["class_type"].as_str() else { continue };
+        let own = OWN_CHOICES.contains(&class);
+        let mut found = vec![];
+        for (section, required) in [("required", true), ("optional", false)] {
+            for (name, spec) in specs[class]["input"][section].as_object().into_iter().flatten() {
+                // ComfyUI's dynamic inputs go by other names in the graph
+                let dynamic = spec[0].as_str().is_some_and(|t| t.starts_with("COMFY_"));
+                let checked = match node["inputs"].get(name) {
+                    _ if dynamic => Ok(None),
+                    None | Some(Value::Null) if required && needed(class, name, spec) => {
+                        Err(problem("required_input_missing", format!("{name}: missing")))
+                    }
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => match as_link(v) {
+                        Some(l) => link(name, l, &spec[0], graph, specs).map(|_| None),
+                        None => value(class, name, v, spec, own, models).map(|n| (n != *v).then_some(n)),
+                    },
+                };
+                match checked {
+                    Ok(Some(v)) => fixed.push((id.clone(), name.clone(), v)),
+                    Ok(None) => {}
+                    Err(p) => {
+                        found.push(json!({"type": p.kind, "message": p.message, "details": name, "extra_info": {"input_name": name}}))
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            errors.insert(id.clone(), json!({"errors": found, "dependent_outputs": [], "class_type": class}));
+        }
+    }
+    for (id, name, v) in fixed {
+        graph[&id]["inputs"][&name] = v;
+    }
+    errors.into_iter().collect()
+}
+
+/// node_errors in words, one line a problem, for whoever shows only the message.
+pub fn summary(errors: &Map<String, Value>) -> String {
+    let lines = errors.iter().flat_map(|(id, e)| {
+        let class = e["class_type"].as_str().unwrap_or("").to_string();
+        e["errors"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(move |p| format!("{class} (node {id}): {}", p["message"].as_str().unwrap_or("")))
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn needs(graph: Value, outputs: &[&str]) -> anyhow::Result<Vec<String>> {
         dependencies(graph.as_object().unwrap(), &outputs.iter().map(|s| s.to_string()).collect::<Vec<_>>())

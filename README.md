@@ -712,6 +712,7 @@ rustyui's additions:
 | `POST /rustyui/history/forget` | `{"ids": [...]}`: take entries off that list; the files stay |
 | `GET /rustyui/thumb?filename=&subfolder=&w=320` | a small copy of an output, 32 to 1024 px wide |
 | `POST /rustyui/write` | `{"idea", "prompt"}` → `{"prompt", "tokens", "seconds"}`, when `--writer` is set |
+| `POST /rustyui/offload` | end the GPU session and keep the raw checkpoint cache in system RAM until `--idle` |
 
 Each entry of `extra_data.extra_pnginfo` is written as a PNG text chunk, as ComfyUI does (JSON
 ASCII-escaped, since PNG text is Latin-1). Model names, `filename_prefix` and `/view` paths are kept

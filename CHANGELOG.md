@@ -83,8 +83,8 @@ All notable changes to rustyui are listed here. The format follows
   opened since. Node ids repeat between graphs.
 - Queueing during a slow poll no longer leaves a second polling loop running.
 - A file that holds no graph leaves the open one as it was.
-- A number sent as `832.0` or `"832"` is read as 832. It used to count as missing, so a width of
-  832.0 rendered at 1024.
+- A number sent as `832.0` or `"832"` is read as 832. It used to fail mid-render as not a whole
+  number.
 - A prompt that is taken off the queue, stopped while it waits for the card, or lost to a crashed
   worker now ends in `/history` too, so a script waiting on `/history/<id>` sees it end. It ends as
   an `error`, as in ComfyUI, with `cancelled: true` in `/rustyui/history` when someone stopped it.
@@ -118,8 +118,8 @@ All notable changes to rustyui are listed here. The format follows
 - A prompt that has waited 30 minutes for a busy ComfyUI on the same card fails and says so. It used
   to start anyway, beside ComfyUI's own work. The prompt writer's limit is now 40 minutes, that wait
   included, and a request that runs out of time leaves the queue.
-- The queue panel loads small thumbnails instead of every full picture. A hidden tab stops polling
-  an idle backend, so the backend can exit.
+- The queue panel loads small thumbnails instead of every full picture. A hidden node-graph tab
+  stops polling an idle backend, so the backend can exit.
 - SDXL releases unused text and image tensors earlier. ESRGAN reuses tile storage,
   reads a PyTorch archive directory once per bulk load and can keep supported image
   reductions on the GPU.

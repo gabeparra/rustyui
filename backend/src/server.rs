@@ -409,10 +409,10 @@ fn ui_update(srv: &Server, s: &mut State, id: &str, fields: Value) {
     }
 }
 
-/// Ends a prompt that did not run to its end: an entry in both histories, whether it was refused
-/// the card, was stopped or taken off the queue, or its worker went down. One that was stopped is
-/// an "error" too, as in ComfyUI (clients wait for success or error, and know no third), and
-/// says `cancelled` besides.
+/// Ends a prompt that did not run to its end: an entry in both histories, whether it waited too
+/// long for the card, was stopped or taken off the queue, or its worker went down. One that was
+/// stopped is an "error" too, as in ComfyUI (clients wait for success or error, and know no third),
+/// and says `cancelled` besides.
 fn end_unfinished(srv: &Server, s: &mut State, job: &Job, e: &anyhow::Error) {
     let cancelled = e.chain().any(|c| c.is::<Interrupted>());
     let reason = if cancelled { Interrupted.to_string() } else { format!("{e:#}") };
@@ -2335,7 +2335,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_refused_the_card_ends_in_both_histories() {
+    fn an_aborted_render_ends_in_both_histories() {
         let srv = test_server();
         let mut s = srv.st.lock().unwrap();
         s.running = Some(test_job("job", 7));
@@ -2551,7 +2551,7 @@ mod tests {
     fn numbers_written_another_way_mean_what_they_say() {
         let models = std::env::temp_dir().join(format!("rustyui-models-{}", new_id()));
         let mut g = text_to_image(&models);
-        // the engine read each of these as "not a number" and took its default: 1024, strength 1
+        // the engine read each of these as "not a whole number" or "not a number" and failed mid-render
         g["5"]["inputs"]["width"] = json!(832.0);
         g["5"]["inputs"]["height"] = json!("1216");
         g["10"]["inputs"]["strength_model"] = json!("0.25");

@@ -683,7 +683,7 @@ ComfyUI's routes, each also under `/api/`:
 | `GET /prompt`, `GET/POST /queue` | the queue; `POST /queue` clears or deletes entries |
 | `GET /history[/<id>]`, `POST /history` | ComfyUI's history entries, with `outputs.<node>.images` |
 | `GET /jobs[/<id>]`, `POST /jobs/<id>/cancel`, `POST /jobs/cancel` | the jobs API ComfyUI's editor uses for its queue and history |
-| `POST /interrupt` | the running render stops at its next step |
+| `POST /interrupt` | the running render stops at its next step or node, or while it waits for ComfyUI to finish. It ends in the history as an `error`, as in ComfyUI, with `cancelled: true` in `/rustyui/history` |
 | `POST /free` | unload the models |
 | `GET /object_info[/<Node>]` | the implemented nodes, with combos listing the installed models |
 | `GET /view?filename=&subfolder=&type=` | a file from the output, input or temp folder |
@@ -703,6 +703,7 @@ rustyui's additions:
 | `GET /progress` | the node running now and its sampler step |
 | `GET /rustyui/status` | the queue, the running node and step, whether a prompt writer is loaded |
 | `GET /rustyui/history[/<id>]` | every prompt run, from any client, with its outputs (and with `<id>`, its graph). Kept across restarts in `$XDG_STATE_HOME/rustyui/history.json` |
+| `POST /rustyui/cancel` | `{"ids": [...]}`: stop or unqueue each prompt, whichever it needs |
 | `POST /rustyui/history/forget` | `{"ids": [...]}`: take entries off that list; the files stay |
 | `GET /rustyui/thumb?filename=&subfolder=&w=320` | a small copy of an output, 32 to 1024 px wide |
 | `POST /rustyui/write` | `{"idea", "prompt"}` → `{"prompt", "tokens", "seconds"}`, when `--writer` is set |

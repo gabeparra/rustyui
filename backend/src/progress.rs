@@ -225,6 +225,20 @@ pub fn stop(prompt: &str) {
     }
 }
 
+/// Fails with Interrupted once `prompt`, which waits for the card, has been asked to stop
+pub fn check_waiting(prompt: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(STOP_AT_START.lock().unwrap().as_deref() != Some(prompt), Interrupted);
+    Ok(())
+}
+
+/// `prompt` ended before it started: a stop kept for its start goes with it
+pub fn forget_stop(prompt: &str) {
+    let mut stop = STOP_AT_START.lock().unwrap();
+    if stop.as_deref() == Some(prompt) {
+        *stop = None;
+    }
+}
+
 /// Fails with Interrupted once /interrupt has asked
 pub fn check() -> anyhow::Result<()> {
     if INTERRUPT.load(Ordering::SeqCst) {
@@ -311,12 +325,17 @@ pub fn json() -> Value {
     }
 }
 
+/// What is above is the process's own: tests that start or stop a prompt take turns.
+#[cfg(test)]
+pub static TEST_TURN: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn an_interrupt_waits_for_its_prompt() {
+        let _turn = TEST_TURN.lock().unwrap_or_else(|p| p.into_inner());
         // nothing runs: a targeted interrupt is not kept, a global one is cleared by the next start
         assert!(!interrupt(Some("a")));
         assert!(check().is_ok());

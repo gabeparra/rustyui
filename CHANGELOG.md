@@ -8,6 +8,7 @@ All notable changes to rustyui are listed here. The format follows
 
 ### Added
 
+- `POST /rustyui/cancel` with `{"ids": [...]}` stops or unqueues each prompt, whichever it needs.
 - SDXL can replay eligible denoising steps with `--cuda-graph`, postpone decode with
   `--phased` and move patched UNet weights to host RAM with `--park-unet` or `--pin-unet`.
   Use `extra_data.rustyui_sdxl` to choose settings for an individual request.
@@ -67,6 +68,11 @@ All notable changes to rustyui are listed here. The format follows
 - A denoise so small that its whole schedule would not fit in memory is refused.
 - A stop sent just as a prompt starts is no longer lost.
 - Videos in the graph view's queue and viewer keep to their frames.
+- A prompt that is taken off the queue, stopped while it waits for the card, or lost to a crashed
+  worker now ends in `/history` too, so a script waiting on `/history/<id>` sees it end. It ends as
+  an `error`, as in ComfyUI, with `cancelled: true` in `/rustyui/history` when someone stopped it.
+- `POST /free` sent while prompts wait frees the card before the next one starts, and does nothing
+  to the next render when no model is loaded.
 - A `history.json` that cannot be read is set aside under another name instead of being replaced by
   an empty one. Saves reach the disk before they take the old file's place, and a full list drops
   finished prompts before ones still waiting.
@@ -92,6 +98,9 @@ All notable changes to rustyui are listed here. The format follows
 
 ### Changed
 
+- A prompt that has waited 30 minutes for a busy ComfyUI on the same card fails and says so. It used
+  to start anyway, beside ComfyUI's own work. The prompt writer's limit is now 40 minutes, that wait
+  included, and a request that runs out of time leaves the queue.
 - SDXL releases unused text and image tensors earlier. ESRGAN reuses tile storage,
   reads a PyTorch archive directory once per bulk load and can keep supported image
   reductions on the GPU.

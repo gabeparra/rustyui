@@ -347,18 +347,7 @@ fn job_detail(srv: &Server, id: &str) -> Option<Value> {
 /// cancel_job: a running job is interrupted, a pending one taken off the queue, a finished or
 /// unknown one left alone. Says whether it acted.
 pub(super) fn cancel(srv: &Server, id: &str) -> bool {
-    let mut s = srv.st.lock().unwrap();
-    if s.running.as_ref().is_some_and(|j| j.id == id) {
-        stop_running(id);
-        return true;
-    }
-    if let Some(at) = s.queue.iter().position(|j| j.id == id) {
-        s.queue.remove(at);
-        ui_update(srv, &mut s, id, json!({"status": "error", "error": "taken off the queue", "finished": now()}));
-        emit_status(s.queue.len() + usize::from(s.running.is_some()));
-        return true;
-    }
-    false
+    super::cancel(srv, &mut srv.st.lock().unwrap(), &[id.to_string()]) > 0
 }
 
 /// The routes of this file; Err hands the request back when `api` is not one of them

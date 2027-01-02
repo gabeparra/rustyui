@@ -9,6 +9,7 @@
 //!   GET  /queue, /prompt, /system_stats, /embeddings, /object_info[/<Node>], /view?filename=...
 //!   GET  /progress                                   -> the node running now and its step
 //!   POST /free, /interrupt, /queue, /history, /jobs/<id>/cancel, /upload/image
+//!   POST /rustyui/cancel {"ids"}                     -> stops or unqueues a prompt, whichever it needs
 //!   POST /rustyui/offload                            -> end GPU session, keep cached raw files until idle
 //!   GET  /ws                                         -> ComfyUI's websocket events
 //!
@@ -38,6 +39,7 @@
 //! send none of these headers.
 
 use crate::graph::{self, Engine};
+use crate::progress::Interrupted;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -72,6 +74,10 @@ and install the backend again. ComfyUI's API answers here either way.</p>";
 
 /// the editor's history entries kept; the oldest go first (the pictures stay where they are)
 const KEEP: usize = 300;
+const COMFY_WAIT: Duration = Duration::from_secs(1800);
+// The wait for ComfyUI, and ten minutes for the writing itself. One deadline also bounds the time
+// spent behind other jobs in the queue.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(COMFY_WAIT.as_secs() + 600);
 
 #[derive(Clone)]
 struct Job {
@@ -132,9 +138,18 @@ fn truthy(v: &Value) -> bool {
 
 /// A request for the prompt writer, answered on `reply` by the worker.
 struct WriteJob {
+    id: String,
+    deadline: Instant,
     idea: String,
     current: String,
     reply: std::sync::mpsc::Sender<std::result::Result<crate::writer::Written, String>>,
+}
+
+impl WriteJob {
+    fn check_deadline(&self) -> Result<()> {
+        anyhow::ensure!(Instant::now() < self.deadline, "prompt writer request expired");
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,6 +235,24 @@ impl State {
             ui_version: (now() * 1000.0) as u64,
             cuda: false,
         }
+    }
+
+    fn next_job(&mut self) -> Option<Next> {
+        // A /free ends this session before either queue can claim the card. An offload only
+        // offers an idle card, so work that came after it goes first.
+        if self.worker.release == Some(Release::All) {
+            return None;
+        }
+        let next = match self.writes.pop_front() {
+            Some(w) => Next::Write(w),
+            None => Next::Render(self.queue.pop_front()?),
+        };
+        self.worker.release = None;
+        Some(next)
+    }
+
+    fn cancel_write(&mut self, id: &str) {
+        self.writes.retain(|w| w.id != id);
     }
 }
 
@@ -360,35 +393,99 @@ fn save_ui(srv: &Server, s: &mut State) {
     }
 }
 
+/// Changes an entry; the caller saves. False when it is no longer listed.
+fn ui_set(s: &mut State, id: &str, fields: Value) -> bool {
+    let Some(e) = s.ui.iter_mut().find(|e| e["id"] == id) else { return false };
+    for (k, v) in fields.as_object().into_iter().flatten() {
+        e[k] = v.clone();
+    }
+    true
+}
+
 fn ui_update(srv: &Server, s: &mut State, id: &str, fields: Value) {
-    if let Some(e) = s.ui.iter_mut().find(|e| e["id"] == id) {
-        for (k, v) in fields.as_object().into_iter().flatten() {
-            e[k] = v.clone();
-        }
+    if ui_set(s, id, fields) {
         save_ui(srv, s);
     }
+}
+
+/// Ends a prompt that did not run to its end: an entry in both histories, whether it was refused
+/// the card, was stopped or taken off the queue, or its worker went down. One that was stopped is
+/// an "error" too, as in ComfyUI (clients wait for success or error, and know no third), and
+/// says `cancelled` besides.
+fn end_unfinished(srv: &Server, s: &mut State, job: &Job, e: &anyhow::Error) {
+    let cancelled = e.chain().any(|c| c.is::<Interrupted>());
+    let reason = if cancelled { Interrupted.to_string() } else { format!("{e:#}") };
+    let (event, mut data) =
+        if cancelled { ("execution_interrupted", json!({})) } else { ("execution_error", json!({"exception_message": reason})) };
+    data["prompt_id"] = json!(job.id);
+    data["node_id"] = Value::Null;
+    data["node_type"] = Value::Null;
+    data["executed"] = json!([]);
+    data["timestamp"] = json!((now() * 1000.0) as u64);
+    record(s, job, json!({}), json!({}), false, vec![json!([event, data])]);
+    let ui =
+        json!({"status": "error", "outputs": [], "error": reason, "cancelled": cancelled, "node": null, "seconds": 0.0, "finished": now()});
+    ui_update(srv, s, &job.id, ui);
+    s.last = Instant::now();
+}
+
+/// The running prompt's end when it never got as far as its graph, or its worker went down.
+fn abort_render(srv: &Server, s: &mut State, reason: &anyhow::Error) {
+    if let Some(job) = s.running.take() {
+        crate::progress::forget_stop(&job.id);
+        end_unfinished(srv, s, &job, reason);
+        emit_status(s.queue.len());
+    }
+}
+
+/// Takes the prompts `ids` off the queue, and stops the one running if it is among them (it gets
+/// its history entry when the worker lets go of it). Answers how many that was.
+fn cancel(srv: &Server, s: &mut State, ids: &[String]) -> usize {
+    let wanted = |id: &str| ids.iter().any(|i| i == id);
+    let (gone, kept): (Vec<Job>, Vec<Job>) = s.queue.drain(..).partition(|j| wanted(&j.id));
+    s.queue = kept.into();
+    for j in &gone {
+        end_unfinished(srv, s, j, &Interrupted.into());
+    }
+    let running = s.running.as_ref().map(|j| j.id.clone()).filter(|id| wanted(id));
+    if let Some(id) = &running {
+        stop_running(id);
+    }
+    if !gone.is_empty() {
+        emit_status(s.queue.len() + usize::from(s.running.is_some()));
+    }
+    gone.len() + usize::from(running.is_some())
+}
+
+/// The strings of a list in a request's body.
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
 }
 
 // ── the worker ───────────────────────────────────────────────────────────────
 
 /// Waits for ComfyUI on this card to finish what it is doing, then asks it to unload.
-fn comfy_yield() {
+fn comfy_yield(current: &dyn Fn() -> Result<()>) -> Result<()> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
-    let deadline = Instant::now() + Duration::from_secs(1800);
+    let deadline = Instant::now() + COMFY_WAIT;
     loop {
+        current()?;
         match agent.get(&format!("{COMFY}/queue")).call().ok().and_then(|r| r.into_json::<Value>().ok()) {
             Some(q) => {
                 let busy = q["queue_running"].as_array().map_or(0, Vec::len) + q["queue_pending"].as_array().map_or(0, Vec::len);
-                if busy == 0 || Instant::now() > deadline {
+                if busy == 0 {
                     break;
                 }
+                anyhow::ensure!(Instant::now() < deadline, "ComfyUI is still using the card");
                 eprintln!("[rustyui] ComfyUI is busy with {busy} job(s); waiting");
                 thread::sleep(Duration::from_secs(3));
             }
-            None => return, // not running: nothing to wait for or free
+            None => return Ok(()), // not running: nothing to wait for or free
         }
     }
+    current()?;
     let _ = agent.post(&format!("{COMFY}/free")).send_json(json!({"unload_models": true, "free_memory": true}));
+    Ok(())
 }
 
 /// Starts a worker when there is work and none is up. Call with the state locked.
@@ -433,7 +530,11 @@ fn worker(srv: Arc<Server>) {
         };
         candle_core::cuda_backend::clear_param_cache();
         eprintln!("[rustyui] {why}: models released, session ended in {:.1} ms", ending.elapsed().as_secs_f64() * 1e3);
-        let mut s = srv.st.lock().unwrap();
+        let mut s = srv.st.lock().unwrap_or_else(|poisoned| {
+            srv.st.clear_poison();
+            poisoned.into_inner()
+        });
+        close_session(&srv, &mut s, &why);
         if !checkpoints.is_empty() {
             s.worker.checkpoint_bytes = checkpoints.iter().map(|f| f.cached_bytes()).sum();
             s.worker.phase = Phase::Offloaded;
@@ -460,6 +561,14 @@ fn worker(srv: Arc<Server>) {
     }
 }
 
+/// What a session leaves behind when its job panicked: the prompt it was running ends as failed
+fn close_session(srv: &Server, s: &mut State, why: &str) {
+    if s.running.is_some() {
+        crate::progress::done();
+        abort_render(srv, s, &anyhow::anyhow!("{why}"));
+    }
+}
+
 enum Next {
     Render(Job),
     Write(WriteJob),
@@ -474,18 +583,18 @@ fn run_jobs(srv: &Arc<Server>, mut checkpoints: Vec<crate::model::File>) -> Sess
         let next = {
             let mut s = srv.st.lock().unwrap();
             loop {
-                if let Some(w) = s.writes.pop_front() {
-                    s.worker.release = None;
-                    s.worker.checkpoint_bytes = 0;
-                    break Next::Write(w);
-                }
-                if let Some(j) = s.queue.pop_front() {
-                    emit_status(s.queue.len() + 1);
-                    s.worker.release = None;
-                    s.running = Some(j.clone());
-                    let id = j.id.clone();
-                    ui_update(srv, &mut s, &id, json!({"status": "running", "started": now()}));
-                    break Next::Render(j);
+                match s.next_job() {
+                    Some(Next::Write(w)) => {
+                        s.worker.checkpoint_bytes = 0;
+                        break Next::Write(w);
+                    }
+                    Some(Next::Render(j)) => {
+                        emit_status(s.queue.len() + 1);
+                        s.running = Some(j.clone());
+                        ui_update(srv, &mut s, &j.id, json!({"status": "running", "started": now()}));
+                        break Next::Render(j);
+                    }
+                    None => {}
                 }
                 let idle = s.last.elapsed() > Duration::from_secs(srv.idle);
                 if idle || s.worker.release.is_some() {
@@ -507,12 +616,17 @@ fn run_jobs(srv: &Arc<Server>, mut checkpoints: Vec<crate::model::File>) -> Sess
                 s = srv.cv.wait_timeout(s, Duration::from_secs(1)).unwrap().0;
             }
         };
-        if !matches!(&next, Next::Render(j) if j.sent_by_comfyui()) {
-            comfy_yield();
-        }
+        // A writer may time out after dequeue, while it waits for ComfyUI, and a render may be
+        // stopped there.
+        let current = || match &next {
+            Next::Write(w) => w.check_deadline(),
+            Next::Render(j) => crate::progress::check_waiting(&j.id),
+        };
+        let yielded = if matches!(&next, Next::Render(j) if j.sent_by_comfyui()) { Ok(()) } else { comfy_yield(&current) };
+        let ready = yielded.and_then(|_| current());
         let job = match next {
             Next::Write(w) => {
-                let answer = (|| {
+                let answer = ready.and_then(|_| {
                     let (model, tokenizer) = srv.writer.clone().ok_or_else(|| anyhow::anyhow!("this backend has no prompt writer"))?;
                     // the writer and a render take turns on the card: the 12B holds about 14 GB
                     checkpoints.clear();
@@ -520,9 +634,10 @@ fn run_jobs(srv: &Arc<Server>, mut checkpoints: Vec<crate::model::File>) -> Sess
                     if writer.is_none() {
                         writer = Some(crate::writer::Writer::load(&model, &tokenizer, &candle_core::Device::new_cuda(0)?)?);
                     }
+                    w.check_deadline()?;
                     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
                     writer.as_mut().unwrap().write(&w.idea, &w.current, seed)
-                })();
+                });
                 if let Ok(r) = &answer {
                     eprintln!("[rustyui] wrote a prompt: {} tokens in {:.1}s", r.tokens, r.seconds);
                 }
@@ -532,6 +647,12 @@ fn run_jobs(srv: &Arc<Server>, mut checkpoints: Vec<crate::model::File>) -> Sess
             }
             Next::Render(job) => job,
         };
+        if let Err(e) = ready {
+            // stopped while it waited, or ComfyUI never let the card go
+            eprintln!("[rustyui] {} not rendered: {e:#}", job.id);
+            abort_render(srv, &mut srv.st.lock().unwrap(), &e);
+            continue;
+        }
         use crate::progress::Outcome;
         // a render does not share the card with the writer (reloaded in a few seconds when asked)
         writer = None;
@@ -590,14 +711,20 @@ fn run_jobs(srv: &Arc<Server>, mut checkpoints: Vec<crate::model::File>) -> Sess
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                let messages = if e.chain().any(|c| c.is::<crate::progress::Interrupted>()) {
+                let cancelled = e.chain().any(|c| c.is::<Interrupted>());
+                let messages = if cancelled {
                     eprintln!("[rustyui] {} interrupted after {secs:.1}s, in node {node} ({class})", job.id);
                     crate::progress::finished(Outcome::Interrupted(&node, &class))
                 } else {
                     eprintln!("[rustyui] {} failed after {secs:.1}s: {msg}", job.id);
                     crate::progress::finished(Outcome::Error(&node, &class, &msg))
                 };
-                (false, messages, json!({"status": "error", "outputs": [], "error": msg, "seconds": secs, "finished": now()}))
+                let at = (!node.is_empty()).then_some(&node);
+                (
+                    false,
+                    messages,
+                    json!({"status": "error", "outputs": [], "error": msg, "cancelled": cancelled, "node": at, "seconds": secs, "finished": now()}),
+                )
             }
         };
         // ComfyUI's order: the history entry, then the queue's status to everyone, then the client
@@ -1515,16 +1642,25 @@ fn write_prompt(srv: &Arc<Server>, req: tiny_http::Request, body: &[u8]) {
         return json_reply(req, 400, json!({"error": {"message": "nothing to write from: give an idea, or a prompt to work on"}}));
     }
     let (tx, rx) = std::sync::mpsc::channel();
+    let id = new_id();
+    let deadline = Instant::now() + WRITE_TIMEOUT;
     {
         let mut s = srv.st.lock().unwrap();
-        s.writes.push_back(WriteJob { idea, current, reply: tx });
+        s.writes.push_back(WriteJob { id: id.clone(), deadline, idea, current, reply: tx });
         s.last = Instant::now();
         wake(srv, &mut s);
     }
-    match rx.recv_timeout(Duration::from_secs(600)) {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(w)) => json_reply(req, 200, json!({"prompt": w.prompt, "tokens": w.tokens, "seconds": w.seconds})),
         Ok(Err(e)) => json_reply(req, 500, json!({"error": {"message": e}})),
-        Err(_) => json_reply(req, 504, json!({"error": {"message": "the writer did not answer within 10 minutes"}})),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            srv.st.lock().unwrap().cancel_write(&id);
+            let msg = format!("the writer did not answer within {} minutes", WRITE_TIMEOUT.as_secs() / 60);
+            json_reply(req, 504, json!({"error": {"message": msg}}))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            json_reply(req, 500, json!({"error": {"message": "the writer worker stopped before replying"}}))
+        }
     }
 }
 
@@ -1628,21 +1764,13 @@ fn handle(srv: &Arc<Server>, mut req: tiny_http::Request) {
             // {"clear": true} empties the queue, {"delete": [ids]} takes those off it
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let mut s = srv.st.lock().unwrap();
-            let mut gone: Vec<String> = vec![];
+            let mut ids = strings(&v["delete"]);
             if truthy(&v["clear"]) {
-                gone.extend(s.queue.drain(..).map(|j| j.id));
+                ids.extend(s.queue.iter().map(|j| j.id.clone()));
             }
-            for id in v["delete"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                if let Some(at) = s.queue.iter().position(|j| j.id == id) {
-                    gone.extend(s.queue.remove(at).map(|j| j.id));
-                }
-            }
-            for id in &gone {
-                ui_update(srv, &mut s, id, json!({"status": "error", "error": "taken off the queue", "finished": now()}));
-            }
-            if !gone.is_empty() {
-                emit_status(s.queue.len() + usize::from(s.running.is_some()));
-            }
+            // only what still waits: the running prompt is /interrupt's
+            ids.retain(|id| s.queue.iter().any(|j| j.id == *id));
+            cancel(srv, &mut s, &ids);
             drop(s);
             reply(req, 200, "text/plain", vec![]);
         }
@@ -1693,7 +1821,10 @@ fn handle(srv: &Arc<Server>, mut req: tiny_http::Request) {
         ("POST", "/free") => {
             let mut s = srv.st.lock().unwrap();
             let loaded = s.worker.phase == Phase::Active;
-            s.worker.release = Some(Release::All);
+            // with no session up there is nothing to release, and the next one need not stop for it
+            if s.worker.phase != Phase::Stopped {
+                s.worker.release = Some(Release::All);
+            }
             srv.cv.notify_all();
             drop(s);
             json_reply(req, 200, json!({"loaded": loaded}));
@@ -1733,6 +1864,11 @@ fn handle(srv: &Arc<Server>, mut req: tiny_http::Request) {
 
         // the editor's own
         ("POST", "/rustyui/write") => write_prompt(srv, req, &body),
+        ("POST", "/rustyui/cancel") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let cancelled = cancel(srv, &mut srv.st.lock().unwrap(), &strings(&v["ids"]));
+            json_reply(req, 200, json!({"cancelled": cancelled}));
+        }
         ("GET", "/rustyui/thumb") => match picture(&srv.out, &query(&q, "filename"), &query(&q, "subfolder")) {
             // a small copy for lists on a phone (the same pictures /view hands out, no others)
             Some(file) => match thumbnail(&file, query(&q, "w").parse::<usize>().unwrap_or(320).clamp(32, 1024)) {
@@ -2152,6 +2288,16 @@ mod tests {
         }
     }
 
+    fn test_write(id: &str) -> WriteJob {
+        WriteJob {
+            id: id.to_owned(),
+            deadline: Instant::now() + WRITE_TIMEOUT,
+            idea: String::new(),
+            current: String::new(),
+            reply: std::sync::mpsc::channel().0,
+        }
+    }
+
     #[test]
     fn history_version_requires_a_successful_rename() {
         let srv = test_server();
@@ -2165,6 +2311,113 @@ mod tests {
         save_ui(&srv, &mut s);
         assert_eq!(s.ui_version, before + 1);
         assert_eq!(serde_json::from_slice::<Vec<Value>>(&fs::read(&srv.ui_file).unwrap()).unwrap(), s.ui);
+        fs::remove_file(&srv.ui_file).unwrap();
+    }
+
+    #[test]
+    fn a_prompt_refused_the_card_ends_in_both_histories() {
+        let srv = test_server();
+        let mut s = srv.st.lock().unwrap();
+        s.running = Some(test_job("job", 7));
+        abort_render(&srv, &mut s, &anyhow::anyhow!("card busy"));
+        assert!(s.running.is_none());
+        assert_eq!(s.ui[0]["status"], "error");
+        assert_eq!(s.order[0], "job");
+        let entry = &s.history["job"];
+        assert_eq!(entry["prompt"][0], 7);
+        assert_eq!(entry["prompt"][4], json!(["9"]));
+        assert_eq!(entry["status"]["status_str"], "error");
+        assert_eq!(entry["status"]["messages"][0][1]["exception_message"], "card busy");
+        fs::remove_file(&srv.ui_file).unwrap();
+    }
+
+    #[test]
+    fn panic_recovery_leaves_no_running_prompt_and_allows_idle_exit() {
+        let _turn = crate::progress::TEST_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let srv = test_server();
+        {
+            let mut s = srv.st.lock().unwrap();
+            s.running = Some(test_job("job", 1));
+            crate::progress::start("job", None);
+            close_session(&srv, &mut s, "a job panicked");
+            assert!(crate::progress::json().is_null());
+            assert_eq!(s.ui[0]["error"], "a job panicked");
+            assert_eq!(s.history["job"]["status"]["status_str"], "error");
+        }
+        assert!(done_for_now(&srv, Duration::from_secs(1)));
+        fs::remove_file(&srv.ui_file).unwrap();
+    }
+
+    #[test]
+    fn free_precedes_both_queues_and_preserves_work_for_next_session() {
+        let srv = test_server();
+        let mut s = srv.st.lock().unwrap();
+        s.worker.release = Some(Release::All);
+        s.writes.push_back(test_write("writer"));
+        s.queue.push_back(test_job("job", 7));
+        assert!(s.next_job().is_none());
+        s.worker = Worker::default(); // the session has ended
+        assert!(matches!(s.next_job(), Some(Next::Write(_))));
+        // an offload only offers an idle card: work that came after it goes first
+        s.worker.release = Some(Release::Gpu);
+        assert!(matches!(s.next_job(), Some(Next::Render(_))));
+        assert!(s.worker.release.is_none());
+    }
+
+    #[test]
+    fn a_writer_timeout_cancels_only_its_request() {
+        let mut s = State::new(vec![]);
+        let mut expired = test_write("expired");
+        expired.deadline = Instant::now();
+        assert!(expired.check_deadline().is_err());
+        s.writes.push_back(expired);
+        s.writes.push_back(test_write("other"));
+        s.cancel_write("expired");
+        assert_eq!(s.writes.len(), 1);
+        assert_eq!(s.writes[0].id, "other");
+        assert!(s.writes[0].check_deadline().is_ok());
+        assert!(WRITE_TIMEOUT > COMFY_WAIT);
+    }
+
+    fn test_job(id: &str, number: u64) -> Job {
+        Job {
+            sdxl: Default::default(),
+            id: id.into(),
+            number: number as f64,
+            graph: json!({"9": {"class_type": "SaveImage"}}),
+            extra: vec![],
+            extra_data: json!({}),
+            outputs: vec!["9".into()],
+        }
+    }
+
+    #[test]
+    fn cancel_takes_off_the_queue_and_stops_the_running_prompt() {
+        let _turn = crate::progress::TEST_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let srv = test_server();
+        let mut s = srv.st.lock().unwrap();
+        s.ui = ["run", "a", "b"].iter().map(|id| json!({"id": id, "status": "queued"})).collect();
+        s.running = Some(test_job("run", 1));
+        s.queue.extend([test_job("a", 2), test_job("b", 3)]);
+        let version = s.ui_version;
+
+        assert_eq!(cancel(&srv, &mut s, &["a".into(), "gone".into()]), 1);
+        assert_eq!(s.queue.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        // a tool waiting for it on /history/<id> sees it end, as an error and as stopped
+        assert_eq!(s.history["a"]["status"]["status_str"], "error");
+        assert_eq!(s.history["a"]["status"]["messages"][0][0], "execution_interrupted");
+        assert_eq!((&s.ui[1]["status"], &s.ui[1]["cancelled"]), (&json!("error"), &json!(true)));
+        assert_eq!(s.ui_version, version + 1);
+        crate::progress::check_waiting("run").unwrap();
+
+        // the running one is the worker's to finish
+        assert_eq!(cancel(&srv, &mut s, &["run".into()]), 1);
+        let stopped = crate::progress::check_waiting("run").unwrap_err();
+        assert!(s.running.is_some());
+        abort_render(&srv, &mut s, &stopped);
+        assert_eq!((&s.ui[0]["cancelled"], &s.ui[0]["error"]), (&json!(true), &json!("Processing interrupted")));
+        // and the stop went with it
+        crate::progress::check_waiting("run").unwrap();
         fs::remove_file(&srv.ui_file).unwrap();
     }
 

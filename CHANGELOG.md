@@ -67,6 +67,9 @@ All notable changes to rustyui are listed here. The format follows
 - A denoise so small that its whole schedule would not fit in memory is refused.
 - A stop sent just as a prompt starts is no longer lost.
 - Videos in the graph view's queue and viewer keep to their frames.
+- A `history.json` that cannot be read is set aside under another name instead of being replaced by
+  an empty one. Saves reach the disk before they take the old file's place, and a full list drops
+  finished prompts before ones still waiting.
 - SDXL tracks CLIP LoRA rounding and the sampling schedule with the checkpoint loader.
   `--independent` starts each graph with a fresh schedule while preserving the order of
   samplers within a graph.

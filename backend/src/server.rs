@@ -42,7 +42,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -198,10 +198,29 @@ struct State {
     /// the editor's history: every prompt run here, oldest first, kept in a file
     /// {id, number, title, queued, status, outputs, error, seconds, finished, graph, workflow}
     ui: Vec<Value>,
-    /// bumped on every change to `ui`, so the editor refetches only then
+    /// bumped after persisting a change to `ui`, so the editor refetches only then
     ui_version: u64,
     /// whether a worker has run in this process: its CUDA context stays until the process exits
     cuda: bool,
+}
+
+impl State {
+    fn new(ui: Vec<Value>) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            writes: VecDeque::new(),
+            running: None,
+            history: HashMap::new(),
+            order: VecDeque::new(),
+            number: 0,
+            last: Instant::now(),
+            worker: Worker::default(),
+            ui,
+            // from the clock, so an open editor sees a restart as a change
+            ui_version: (now() * 1000.0) as u64,
+            cuda: false,
+        }
+    }
 }
 
 struct Server {
@@ -284,17 +303,61 @@ fn title_of(graph: &Value) -> Value {
 
 // ── the editor's history ─────────────────────────────────────────────────────
 
+fn unfinished(e: &Value) -> bool {
+    matches!(e["status"].as_str(), Some("queued") | Some("running"))
+}
+
+/// The history the last run left; what was still queued or running then is lost. A file that
+/// cannot be read is set aside, not written over with an empty one by the next prompt.
+fn load_ui(file: &Path) -> Vec<Value> {
+    let bytes = match fs::read(file) {
+        Ok(b) => b,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("[rustyui] could not read the history in {}: {e}", file.display());
+            }
+            return vec![];
+        }
+    };
+    let mut ui: Vec<Value> = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        let aside = file.with_extension(format!("json.unreadable-{}", now() as u64));
+        let kept =
+            fs::rename(file, &aside).map_or_else(|e| format!("could not be set aside: {e}"), |_| format!("is now {}", aside.display()));
+        eprintln!("[rustyui] the history in {} is not readable ({e}); it {kept}, and a new one starts", file.display());
+        vec![]
+    });
+    for e in ui.iter_mut().filter(|e| unfinished(e)) {
+        e["status"] = json!("lost");
+        e["error"] = json!("the backend stopped before this prompt finished; its picture, if any, is in the output folder");
+    }
+    ui
+}
+
 fn save_ui(srv: &Server, s: &mut State) {
-    let excess = s.ui.len().saturating_sub(KEEP);
-    s.ui.drain(..excess);
-    if let Some(dir) = srv.ui_file.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
+    // the oldest go first, but never one still to run: its picture would have no entry to go in
+    let mut excess = s.ui.len().saturating_sub(KEEP);
+    s.ui.retain(|e| {
+        let drop = excess > 0 && !unfinished(e);
+        excess -= drop as usize;
+        !drop
+    });
     let tmp = srv.ui_file.with_extension("json.tmp");
-    if fs::write(&tmp, Value::Array(s.ui.clone()).to_string()).is_ok() {
-        let _ = fs::rename(&tmp, &srv.ui_file);
+    let persist = || -> std::io::Result<()> {
+        if let Some(dir) = srv.ui_file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec(&s.ui)?)?;
+        file.sync_all()?; // else a power cut can leave the new name on an empty file
+        fs::rename(&tmp, &srv.ui_file)
+    };
+    match persist() {
+        Ok(()) => s.ui_version += 1,
+        Err(err) => {
+            let _ = fs::remove_file(tmp);
+            eprintln!("[rustyui] could not save history to {}: {err}", srv.ui_file.display());
+        }
     }
-    s.ui_version += 1;
 }
 
 fn ui_update(srv: &Server, s: &mut State, id: &str, fields: Value) {
@@ -1777,31 +1840,10 @@ pub fn serve(o: Options) -> Result<()> {
     let state_dir = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/state")).join("rustyui");
     let ui_file = state_dir.join("history.json");
     // the editor's history from the last run; what was still queued or running then is lost
-    let mut ui: Vec<Value> = fs::read_to_string(&ui_file)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
-    for e in ui.iter_mut().filter(|e| matches!(e["status"].as_str(), Some("queued") | Some("running"))) {
-        e["status"] = json!("lost");
-        e["error"] = json!("the backend stopped before this prompt finished; its picture, if any, is in the output folder");
-    }
+    let ui = load_ui(&ui_file);
     let srv = Arc::new(Server {
         sdxl,
-        st: Mutex::new(State {
-            queue: VecDeque::new(),
-            writes: VecDeque::new(),
-            running: None,
-            history: HashMap::new(),
-            order: VecDeque::new(),
-            number: 0,
-            last: Instant::now(),
-            worker: Worker::default(),
-            ui,
-            // from the clock, so an open editor sees a restart as a change
-            ui_version: (now() * 1000.0) as u64,
-            cuda: false,
-        }),
+        st: Mutex::new(State::new(ui)),
         cv: Condvar::new(),
         last_request: Mutex::new(Instant::now()),
         last_use: Mutex::new(Instant::now()),
@@ -2088,5 +2130,74 @@ mod tests {
         let g = json!({"9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "portraits/lighthouse", "images": ["8", 0]}}});
         assert_eq!(title_of(&g), json!("portraits/lighthouse"));
         assert_eq!(title_of(&json!({})), Value::Null);
+    }
+
+    fn test_server() -> Server {
+        Server {
+            st: Mutex::new(State::new(vec![json!({"id": "job", "status": "running"})])),
+            cv: Condvar::new(),
+            last_request: Mutex::new(Instant::now() - Duration::from_secs(5)),
+            last_use: Mutex::new(Instant::now()),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            out: PathBuf::new(),
+            models: PathBuf::new(),
+            idle: 60,
+            frontend: None,
+            ui_file: std::env::temp_dir().join(format!("rustyui-{}.json", new_id())),
+            prefix: String::new(),
+            mirror: None,
+            writer: None,
+            no_video: false,
+            sdxl: Default::default(),
+        }
+    }
+
+    #[test]
+    fn history_version_requires_a_successful_rename() {
+        let srv = test_server();
+        let mut s = srv.st.lock().unwrap();
+        let before = s.ui_version;
+        fs::create_dir(&srv.ui_file).unwrap(); // only the final rename fails
+        save_ui(&srv, &mut s);
+        assert_eq!(s.ui_version, before);
+        assert!(!srv.ui_file.with_extension("json.tmp").exists());
+        fs::remove_dir(&srv.ui_file).unwrap();
+        save_ui(&srv, &mut s);
+        assert_eq!(s.ui_version, before + 1);
+        assert_eq!(serde_json::from_slice::<Vec<Value>>(&fs::read(&srv.ui_file).unwrap()).unwrap(), s.ui);
+        fs::remove_file(&srv.ui_file).unwrap();
+    }
+
+    #[test]
+    fn a_full_history_lets_finished_prompts_go_before_waiting_ones() {
+        let srv = test_server();
+        let mut s = srv.st.lock().unwrap();
+        // two waiting at the front, behind them more finished ones than the list keeps
+        s.ui = vec![json!({"id": "w1", "status": "running"}), json!({"id": "w2", "status": "queued"})];
+        s.ui.extend((0..KEEP).map(|i| json!({"id": format!("d{i}"), "status": "success"})));
+        save_ui(&srv, &mut s);
+        assert_eq!(s.ui.len(), KEEP);
+        assert_eq!((&s.ui[0]["id"], &s.ui[1]["id"], &s.ui[2]["id"]), (&json!("w1"), &json!("w2"), &json!("d2")));
+        fs::remove_file(&srv.ui_file).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_history_is_set_aside_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("rustyui-history-{}", new_id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("history.json");
+        assert!(load_ui(&file).is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::write(&file, br#"[{"id": "a", "status": "success"}, {"id": "b", "sta"#).unwrap();
+        assert!(load_ui(&file).is_empty());
+        let left: Vec<PathBuf> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].to_string_lossy().contains("history.json.unreadable-"), "{left:?}");
+        assert!(fs::read_to_string(&left[0]).unwrap().contains("\"a\""));
+        // a good one: what was under way is lost, the rest as it was
+        fs::write(&file, br#"[{"id": "a", "status": "success"}, {"id": "b", "status": "running"}]"#).unwrap();
+        let ui = load_ui(&file);
+        assert_eq!((&ui[0]["status"], &ui[1]["status"]), (&json!("success"), &json!("lost")));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -87,10 +87,15 @@ only while there is room for what runs next.
 - **ComfyUI's API.** `/prompt`, `/queue`, `/history`, `/jobs`, `/object_info`, `/view`,
   `/upload/image`, `/interrupt`, `/free` and the rest, also under `/api/`, plus the websocket
   `/ws` with ComfyUI's events. Existing clients and scripts work unchanged.
+- **Checked before it runs.** A graph with a broken link, a missing model or a number out of range is
+  refused as it arrives, with the node and the input at fault, not halfway through a render.
 - **ComfyUI's results.** Seeds, prompt weighting, sigma schedules, samplers, LoRA folding,
   upscaling and VAE rounding follow ComfyUI's arithmetic, kernel for kernel where it matters.
 - **SDXL, end to end.** Text to image, img2img, inpainting, the hires fix, LoRAs, textual-inversion
   embeddings, regional prompts and per-prompt LoRA hooks, ControlNet, a detailer, tiled prompts.
+- **SDXL memory and speed settings.** Keep or park the UNet between renders, decode after all the
+  sampling, cache checkpoints in RAM, or replay the denoiser as a CUDA graph, for the whole server or
+  for one request. All are off by default: see [SDXL image options](#sdxl-image-options).
 - **LTX-2.3 video (in progress).** Text to video and image to video with sound, through ComfyUI's
   own LTX nodes, guides, latent upscalers and LoRAs.
 - **Custom node packs, ported natively.** Selected nodes from KJNodes, ComfyUI-Frame-Interpolation,
@@ -928,8 +933,9 @@ rustyui/
 │   ├── src/
 │   │   ├── main.rs            the command line
 │   │   ├── server*.rs         the HTTP API, websocket, queue, jobs, files and user data
+│   │   ├── validate.rs        checks a graph before it is queued
 │   │   ├── graph*.rs          runs a ComfyUI API graph node by node, caching models and outputs
-│   │   ├── model.rs           checkpoint and LoRA loading
+│   │   ├── model.rs, sdxl.rs  checkpoint and LoRA loading, SDXL's memory and speed settings
 │   │   ├── clip.rs, prompt.rs, tokenizer.rs   SDXL's text encoders and ComfyUI's prompt rules
 │   │   ├── unet.rs, vae.rs    the SDXL UNet and VAE
 │   │   ├── sampling.rs, brownian.rs, torchcpu.rs, rng.rs   schedules, samplers and torch's RNGs

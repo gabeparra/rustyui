@@ -363,6 +363,7 @@ function positiveNode(): LGraphNode | null {
 
 /** The idea, with the prompt as it stands (its character and style tags stay), into that node. */
 async function writePrompt() {
+  if (writing.value) return
   const node = positiveNode()
   const widget = node?.widgets?.find((w: any) => w.name === 'text') as any
   if (!widget) return toast('there is no prompt node to write into', 'error')
@@ -564,7 +565,7 @@ onBeforeUnmount(() => {
       <button title="Unload the backend's models (frees the card)" @click="freeVram">Free VRAM</button>
       <template v-if="status?.writer">
         <span class="sep"></span>
-        <input v-model="idea" class="idea" placeholder="an idea for the prompt writer" @keydown.enter="writePrompt" />
+        <input v-model="idea" class="idea" placeholder="an idea for the prompt writer" @keydown.enter.exact="writePrompt" />
         <button :disabled="writing" title="An LLM on the card writes the tags into the prompt node" @click="writePrompt">{{ writing ? 'Writing…' : 'Write' }}</button>
       </template>
       <div class="spacer"></div>
